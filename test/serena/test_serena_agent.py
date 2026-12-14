@@ -1067,7 +1067,7 @@ class TestSerenaAgent:
         [pytest.param(LanguageServerId.PYTHON, marks=get_pytest_markers(LanguageServerId.PYTHON))],
         indirect=True,
     )
-    def test_find_reference_locations(self, serena_agent: SerenaAgent) -> None:
+    def test_find_reference_locations(self, serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
         relative_path = os.path.join("test_repo", "models.py")
         project = serena_agent.get_active_project_or_raise()
         line, source_line = next(
@@ -1078,7 +1078,24 @@ class TestSerenaAgent:
         expected = {"relative_path": relative_path, "line": line, "column": source_line.index("-> User") + len("-> ")}
         tool = serena_agent.get_tool(FindReferencingSymbolsTool)
 
-        assert expected in json.loads(tool.apply("User", relative_path, locations_only=True))
+        locations = json.loads(tool.apply("User", relative_path, locations_only=True))
+        assert expected in locations
+
+        send = project.get_language_server_manager_or_raise().get_language_server(relative_path).server.send
+        references = send.references
+
+        def references_with_declaration(params):
+            line, column = params["position"]["line"], params["position"]["character"]
+            declaration = {
+                "uri": params["textDocument"]["uri"],
+                "range": {"start": {"line": line, "character": column - 1}, "end": {"line": line, "character": column + 4}},
+            }
+            return [declaration, *(references(params) or [])]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(send, "references", references_with_declaration)
+            assert json.loads(tool.apply("User", relative_path, locations_only=True)) == locations
+
         assert expected in json.loads(tool.apply("User", relative_path, include_kinds=[SymbolKind.Function], locations_only=True))
         excluded = tool.apply(
             "User",

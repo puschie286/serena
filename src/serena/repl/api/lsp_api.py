@@ -6,7 +6,7 @@ The implementation of language server (LSP)-backed operations.
 import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from serena.code_editor import LanguageServerCodeEditor
@@ -555,7 +555,7 @@ class LspApi(FacadeApi):
         :param exclude_kinds: optional list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude.
         :param locations_only: return reference locations as project-relative paths and zero-based line and column numbers.
             Without kind filters, returns occurrences reported by the language server, including references in imports
-            and excluding the declaration. Kind filters still inspect the containing symbols.
+            and excluding the declaration. Columns use the language server's position encoding. Kind filters use containing symbols.
         :return: the references to the symbol
         """
         self._get_project().validate_relative_path(relative_path)
@@ -569,7 +569,7 @@ class LspApi(FacadeApi):
             locations = symbol_retriever.find_reference_locations(
                 name_path, relative_path, include_kinds=self._parse_kinds(include_kinds), exclude_kinds=self._parse_kinds(exclude_kinds)
             )
-            return JsonObject([asdict(location) for location in locations], JsonObjectRenderer(self._agent, max_answer_chars))
+            return JsonObject([location.to_dict() for location in locations], JsonObjectRenderer(self._agent, max_answer_chars))
 
         references = symbol_retriever.find_referencing_symbols(
             name_path,

@@ -186,7 +186,7 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param max_answer_chars: max result length; -1 for default
         :param locations_only: return `relative_path` and zero-based `line` and `column` for each reference.
             Without kind filters, returns occurrences reported by the language server, including references in imports
-            and excluding the declaration. Kind filters still inspect the containing symbols.
+            and excluding the declaration. Columns use the language server's position encoding. Kind filters use containing symbols.
         :return: the references as JSON
         """
         return (
