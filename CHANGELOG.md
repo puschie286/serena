@@ -92,6 +92,10 @@ Status of the `main` branch. Changes prior to the next official version change w
   - Fix: with `typescript_tsgo`, reference searches missed imports, re-exports and implementing members,
     so `safe_delete_symbol` could delete a symbol that was still re-exported (#2286)
 
+* Tools:
+  - Add `locations_only` to `find_referencing_symbols` to return project-relative paths and zero-based
+    reference positions without symbol details or code snippets.
+
 * CLI:
   - health-check: Remove the "find references" step, as it is not universally supported by language servers (#2253)
 

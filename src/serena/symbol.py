@@ -548,6 +548,15 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
         return result
 
 
+@dataclass(frozen=True)
+class ReferenceLocation:
+    """The project-relative path and zero-based start position of a reference."""
+
+    relative_path: str
+    line: int
+    column: int
+
+
 @dataclass
 class ReferenceInLanguageServerSymbol(ToStringMixin):
     """
@@ -808,6 +817,41 @@ class LanguageServerSymbolRetriever:
             if symbol.location == location:
                 return symbol
         return None
+
+    def find_reference_locations(
+        self,
+        name_path: str,
+        relative_file_path: str,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> list[ReferenceLocation]:
+        """Find the start positions of references to the given symbol.
+
+        When filtering by kind, resolve the containing symbol and apply the same filters as the symbol lookup.
+        """
+        locations: list[ReferenceLocation] = []
+        if include_kinds is not None or exclude_kinds is not None:
+            references = self.find_referencing_symbols(
+                name_path, relative_file_path, include_kinds=include_kinds, exclude_kinds=exclude_kinds
+            )
+            for reference in references:
+                path = reference.get_relative_path()
+                assert path is not None
+                locations.append(ReferenceLocation(path, reference.line, reference.character))
+            return locations
+
+        # request reference locations directly at the declaration
+        location = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path).location
+        if not location.has_position_in_file():
+            raise ValueError("Symbol location does not contain a valid position in a file")
+        assert location.relative_path is not None and location.line is not None and location.column is not None
+        lang_server = self.get_language_server(location.relative_path)
+        for reference_location in lang_server.request_references(location.relative_path, location.line, location.column):
+            path = reference_location["relativePath"]
+            assert path is not None
+            start = reference_location["range"]["start"]
+            locations.append(ReferenceLocation(path, start["line"], start["character"]))
+        return locations
 
     def find_referencing_symbols(
         self,

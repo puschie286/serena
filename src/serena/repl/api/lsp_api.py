@@ -6,7 +6,7 @@ The implementation of language server (LSP)-backed operations.
 import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from serena.code_editor import LanguageServerCodeEditor
@@ -35,7 +35,7 @@ from serena.util.text_utils import TextOutputUtils, find_text_coordinates
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
-from ..representable import Renderer, RepresentableViaRenderer
+from ..representable import JsonObject, JsonObjectRenderer, Renderer, RepresentableViaRenderer
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
@@ -542,16 +542,20 @@ class LspApi(FacadeApi):
         include_kinds: Sequence[int] = (),
         exclude_kinds: Sequence[int] = (),
         max_answer_chars: int = -1,
-    ) -> LspReferenceCollection:
+        locations_only: bool = False,
+    ) -> LspReferenceCollection | JsonObject:
         """
         Finds references to the symbol at the given `name_path`.
 
-        The result will contain metadata about the referencing symbols as well as a short code snippet around the reference.
+        By default, the result contains metadata for the referencing symbols and a short code snippet for each reference.
 
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.
         :param include_kinds: (optional) limits results to the given LSP symbol kinds (integers, i.e. values of `SymbolKind`)
         :param exclude_kinds: optional list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude.
+        :param locations_only: return reference locations as project-relative paths and zero-based line and column numbers.
+            Without kind filters, returns occurrences reported by the language server, including references in imports
+            and excluding the declaration. Kind filters still inspect the containing symbols.
         :return: the references to the symbol
         """
         self._get_project().validate_relative_path(relative_path)
@@ -561,6 +565,12 @@ class LspApi(FacadeApi):
             self._get_project().ls_sync_file_system_changes()
 
         symbol_retriever = self._create_symbol_retriever()
+        if locations_only:
+            locations = symbol_retriever.find_reference_locations(
+                name_path, relative_path, include_kinds=self._parse_kinds(include_kinds), exclude_kinds=self._parse_kinds(exclude_kinds)
+            )
+            return JsonObject([asdict(location) for location in locations], JsonObjectRenderer(self._agent, max_answer_chars))
+
         references = symbol_retriever.find_referencing_symbols(
             name_path,
             relative_file_path=relative_path,
