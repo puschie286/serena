@@ -74,6 +74,7 @@ from tempfile import TemporaryDirectory
 from overrides import override
 
 from solidlsp import ls_types
+from solidlsp.language_servers.angular_workspace import AngularWorkspaceVersions, discover_angular_workspace_versions
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
 from solidlsp.language_servers.typescript_language_server import (
     TypeScriptLanguageServer,
@@ -215,6 +216,71 @@ class AngularTypeScriptServer(TypeScriptLanguageServer):
         super()._start_server()
 
 
+@dataclasses.dataclass(frozen=True)
+class _EslintConfig:
+    path: pathlib.Path
+    directory: pathlib.Path
+
+
+@dataclasses.dataclass(frozen=True)
+class _CachedEslintConfig:
+    config: _EslintConfig | None
+    stamps: dict[pathlib.Path, tuple[int, int, int] | None]
+
+
+class _EslintConfigDiscovery:
+    """Cache nearest flat configs by source directory within an activated project."""
+
+    _CONFIG_NAMES = (
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        "eslint.config.mts",
+        "eslint.config.cts",
+    )
+
+    def __init__(self, project_root: pathlib.Path):
+        self._project_root = project_root
+        self._cache: dict[pathlib.Path, _CachedEslintConfig] = {}
+
+    @staticmethod
+    def _path_stamp(path: pathlib.Path) -> tuple[int, int, int] | None:
+        try:
+            stat = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns
+
+    def find(self, source_directory: pathlib.Path) -> _EslintConfig | None:
+        if not source_directory.is_relative_to(self._project_root):
+            return None
+        cached = self._cache.get(source_directory)
+        if cached is not None and all(self._path_stamp(path) == stamp for path, stamp in cached.stamps.items()):
+            return cached.config
+
+        # watch the searched directories for additions, removals, and renames
+        config = None
+        stamps: dict[pathlib.Path, tuple[int, int, int] | None] = {}
+        for directory in (source_directory, *source_directory.parents):
+            stamps[directory] = self._path_stamp(directory)
+            candidates = (directory / name for name in self._CONFIG_NAMES)
+            candidate = next((path for path in candidates if path.is_file()), None)
+            if candidate is not None:
+                config_path = candidate.resolve()
+                if not config_path.is_relative_to(self._project_root):
+                    raise SolidLSPException(f"Discovered ESLint configuration is outside the project root: {candidate}")
+                if candidate != config_path:
+                    stamps[candidate] = self._path_stamp(candidate)
+                config = _EslintConfig(config_path, directory)
+                break
+            if directory == self._project_root:
+                break
+
+        self._cache[source_directory] = _CachedEslintConfig(config, stamps)
+        return config
+
+
 class AngularLanguageServer(SolidLanguageServer):
     """
     Angular Language Server — dual-process orchestration of ngserver + a companion
@@ -230,7 +296,7 @@ class AngularLanguageServer(SolidLanguageServer):
         * ``typescript_language_server_version``: typescript-language-server version
           (default: ``5.1.3``).
         * ``npm_registry``: optional alternative npm registry URL.
-        * ``eslint_config_path``: project-relative ESLint configuration for diagnostics in trusted projects.
+        * ``eslint_config_path``: project-relative ESLint configuration or ``auto`` for diagnostics in trusted projects.
     """
 
     NG_SERVER_READY_TIMEOUT = 30.0
@@ -240,8 +306,10 @@ class AngularLanguageServer(SolidLanguageServer):
     HTML_SERVER_READY_TIMEOUT = 10.0
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
+        workspace_versions = discover_angular_workspace_versions(repository_root_path, is_project_trusted=config.is_project_trusted)
+        self._has_resolved_angular_core = workspace_versions.has_angular_core
         ng_executable, self._tsdk_path, self._ts_ls_executable, self._angular_plugin_path, self._install_dir = (
-            self._setup_runtime_dependencies(config, solidlsp_settings)
+            self._setup_runtime_dependencies(solidlsp_settings, workspace_versions)
         )
         ng_cmd = [
             ng_executable,
@@ -264,15 +332,19 @@ class AngularLanguageServer(SolidLanguageServer):
         self._html_server: VsCodeHtmlLanguageServer | None = None
         self._html_server_started = False
 
-        self._eslint_config_path: pathlib.Path | None = None
+        self._eslint_config: _EslintConfig | None = None
+        self._eslint_config_discovery: _EslintConfigDiscovery | None = None
         if config.is_project_trusted:
-            eslint_config = self._custom_settings.get("eslint_config_path")
-            if eslint_config is not None:
+            eslint_setting = self._custom_settings.get("eslint_config_path")
+            if eslint_setting is not None:
                 project_root = pathlib.Path(repository_root_path).resolve()
-                config_path = (project_root / eslint_config).resolve()
-                if not config_path.is_relative_to(project_root):
-                    raise ValueError("Angular eslint_config_path must be inside the project root.")
-                self._eslint_config_path = config_path
+                if eslint_setting == "auto":
+                    self._eslint_config_discovery = _EslintConfigDiscovery(project_root)
+                else:
+                    config_path = (project_root / eslint_setting).resolve()
+                    if not config_path.is_relative_to(project_root):
+                        raise ValueError("Angular eslint_config_path must be inside the project root.")
+                    self._eslint_config = _EslintConfig(config_path, config_path.parent)
 
     @classmethod
     @override
@@ -321,7 +393,7 @@ class AngularLanguageServer(SolidLanguageServer):
 
     @classmethod
     def _setup_runtime_dependencies(
-        cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings
+        cls, solidlsp_settings: SolidLSPSettings, workspace_versions: AngularWorkspaceVersions
     ) -> tuple[str, str, str, str, str]:
         """
         Install the Angular LS stack into the managed ls_resources_dir.
@@ -333,9 +405,31 @@ class AngularLanguageServer(SolidLanguageServer):
 
         ng_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.ANGULAR)
         ts_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
-        ls_version = ng_settings.get("angular_language_server_version", DEFAULT_ANGULAR_LANGUAGE_SERVER_VERSION)
-        svc_version = ng_settings.get("angular_language_service_version", DEFAULT_ANGULAR_LANGUAGE_SERVICE_VERSION)
-        ts_version = ng_settings.get("typescript_version", ts_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION))
+        server_override = ng_settings.get("angular_language_server_version")
+        service_override = ng_settings.get("angular_language_service_version")
+        ts_override = ng_settings.get("typescript_version", ts_settings.get("typescript_version"))
+
+        angular_version = workspace_versions.angular
+        workspace_ts_version = workspace_versions.typescript
+        has_angular_versions = angular_version is not None or (server_override is not None and service_override is not None)
+        has_ts_version = workspace_ts_version is not None or ts_override is not None
+        if (angular_version is not None or workspace_ts_version is not None) and not (has_angular_versions and has_ts_version):
+            log.warning(
+                "Incomplete Angular and TypeScript version discovery (Angular: %s, TypeScript: %s). "
+                "Keeping managed defaults for unspecified versions. Install the project dependencies or set the missing version in Serena.",
+                angular_version or "unresolved",
+                workspace_ts_version or "unresolved",
+            )
+            angular_version = None
+            workspace_ts_version = None
+
+        ls_version = server_override or angular_version or DEFAULT_ANGULAR_LANGUAGE_SERVER_VERSION
+        svc_version = service_override or angular_version or DEFAULT_ANGULAR_LANGUAGE_SERVICE_VERSION
+        ts_version = ts_override or workspace_ts_version or DEFAULT_TYPESCRIPT_VERSION
+        if angular_version is not None or workspace_ts_version is not None:
+            log.info(
+                "Selected Angular workspace tooling: ngserver %s, language service %s, TypeScript %s", ls_version, svc_version, ts_version
+            )
         tsls_version = ng_settings.get(
             "typescript_language_server_version",
             ts_settings.get("typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION),
@@ -556,6 +650,9 @@ class AngularLanguageServer(SolidLanguageServer):
 
     def _check_angular_core_in_project(self) -> None:
         """Warn loudly if the project does not appear to have @angular/core installed."""
+        if self._has_resolved_angular_core:
+            return
+
         found = self._find_angular_core_install()
         if found is None:
             log.warning(
@@ -975,12 +1072,19 @@ class AngularLanguageServer(SolidLanguageServer):
 
     def _request_eslint_diagnostics(self, relative_file_path: str) -> ls_types.FileDiagnostics:
         """Run the project's configured ESLint for a TypeScript file or external template."""
-        config_path = self._eslint_config_path
-        if config_path is None:
+        config = self._eslint_config
+        discovery = self._eslint_config_discovery
+        if config is None and discovery is None:
             return ls_types.FileDiagnostics([])
-        config_dir = config_path.parent
         file_path = pathlib.Path(self.repository_root_path, relative_file_path).resolve()
-        if file_path.suffix.lower() not in {".ts", ".tsx", ".mts", ".cts", ".html"} or not file_path.is_relative_to(config_dir):
+        if file_path.suffix.lower() not in {".ts", ".tsx", ".mts", ".cts", ".html"}:
+            return ls_types.FileDiagnostics([])
+        if discovery is not None:
+            try:
+                config = discovery.find(file_path.parent)
+            except OSError as exc:
+                raise SolidLSPException(f"Could not discover an ESLint config for {relative_file_path}: {exc}") from exc
+        if config is None or not file_path.is_relative_to(config.directory):
             return ls_types.FileDiagnostics([])
 
         eslint_cli = pathlib.Path(self.repository_root_path, "node_modules", "eslint", "bin", "eslint.js")
@@ -996,7 +1100,7 @@ class AngularLanguageServer(SolidLanguageServer):
                     node,
                     str(eslint_cli),
                     "--config",
-                    str(config_path),
+                    str(config.path),
                     "--format",
                     "json",
                     "--output-file",
@@ -1004,7 +1108,7 @@ class AngularLanguageServer(SolidLanguageServer):
                     "--",
                     str(file_path),
                 ]
-                result = subprocess_run(command, cwd=config_dir, encoding="utf-8", timeout=30)
+                result = subprocess_run(command, cwd=config.directory, encoding="utf-8", timeout=30)
                 console_output = "\n".join(output.strip() for output in (result.stdout, result.stderr) if output.strip())
                 if result.returncode not in (0, 1):
                     raise SolidLSPException(f"ESLint failed for {relative_file_path} (exit {result.returncode})\n{console_output}")

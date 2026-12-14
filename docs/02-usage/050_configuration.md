@@ -415,12 +415,18 @@ Supported settings:
 |---|---|---|
 | `angular_language_server_version` | `21.2.10` | Override the bundled `@angular/language-server` npm package version Serena installs. |
 | `angular_language_service_version` | `21.2.10` | Override the bundled `@angular/language-service` tsserver plugin version. |
-| `eslint_config_path` | `null` | Project-relative path to an ESLint config for a trusted project. Install ESLint in the project root. Explicit file-diagnostics requests run ESLint from the config directory for TypeScript files and external HTML templates under that directory. |
+| `eslint_config_path` | `null` | Project-relative path to an ESLint config, or `auto` to discover the nearest flat config. Install ESLint in the project root's `node_modules`. This setting applies to explicit diagnostics for TypeScript files and external HTML templates in trusted projects. |
 | `typescript_version` | `5.9.3` | Override the bundled `typescript` npm package version. Falls back to `ls_specific_settings.typescript.typescript_version` if unset. |
 | `typescript_language_server_version` | `5.1.3` | Override the bundled `typescript-language-server` version. Falls back to `ls_specific_settings.typescript.typescript_language_server_version` if unset. |
 | `npm_registry` | `null` | Override the npm registry Serena uses for the managed install. Falls back to `ls_specific_settings.typescript.npm_registry` if unset. |
 
 Notes:
+- In trusted projects, the Angular adapter selects its managed versions from the packages resolved by the activated
+  workspace. Exact declarations in the workspace manifest can supply versions when packages are unavailable.
+  Explicit version settings take precedence. When a complete toolchain cannot be detected, Serena retains its
+  configured versions and managed defaults.
+- ESLint auto discovery searches from each file's directory up to the project root. Serena caches the lookup per
+  directory and refreshes it when directory entries change. ESLint runs from the selected config's directory.
 - The HTML companion (`vscode-html-language-server`) is configured via `ls_specific_settings.html` — see the HTML section below.
 - `ls_path` is not supported (see note above the AL section).
 
