@@ -2,11 +2,11 @@
 
 import concurrent.futures
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from threading import Thread
-from time import perf_counter
 from typing import Generic, TypeVar
 
 from sensai.util import logging
@@ -47,7 +47,7 @@ class TaskExecutor:
             self.logged = logged
             self.timeout = timeout
             self._function = function
-            self._queued_at = perf_counter() if logged and log.isEnabledFor(logging.DEBUG) else None
+            self._queued_at = time.perf_counter() if logged and log.isEnabledFor(logging.DEBUG) else None
 
         def _tostring_includes(self) -> list[str]:
             return ["name"]
@@ -136,7 +136,7 @@ class TaskExecutor:
 
             # start task execution asynchronously
             if task._queued_at is not None:
-                log.debug("perf: task_queue_wait task=%s elapsed_ms=%.2f", task.name, (perf_counter() - task._queued_at) * 1000)
+                log.debug("perf: task_queue_wait task=%s elapsed_ms=%.2f", task.name, (time.perf_counter() - task._queued_at) * 1000)
             if task.logged:
                 log.info("Starting execution of %s", task.name)
             task.start()
