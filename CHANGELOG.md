@@ -49,11 +49,9 @@ Status of the `main` branch. Changes prior to the next official version change w
   - Fix: When applying a non-symbolic edit, do not raise a post-edit exception during IDE file refresh
     if the IDE's plugin server is not reachable.
 
-* Tools:
-  - Fix: Tool `get_current_config` can now be called without an active project (#2332)
-
 * Language Servers:
   - Fix: `get_diagnostics_for_file` reports when no configured language server supports the requested file.
+  - Fix: C# reference lookups reflect externally edited, added, renamed, and deleted source files.
   - Fix: skip directories when discovering Astro source files (#2314)
   - Fix: `find_implementations` can now find TypeScript interface implementations in Vue projects (#2218)
   - Fix: Nix `replace_symbol_body` deleted a binding's trailing semicolon. The symbol range was extended to
@@ -97,6 +95,9 @@ Status of the `main` branch. Changes prior to the next official version change w
     of a fixed delay before the first cross-file request; add `jvm_options` setting (e.g. `-Xmx`).
   - Fix: with `typescript_tsgo`, reference searches missed imports, re-exports and implementing members,
     so `safe_delete_symbol` could delete a symbol that was still re-exported (#2286)
+
+* Tools:
+  - Fix: Tool `get_current_config` can now be called without an active project (#2332)
 
 * CLI:
   - health-check: Remove the "find references" step, as it is not universally supported by language servers (#2253)
