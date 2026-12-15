@@ -1062,6 +1062,50 @@ class TestSerenaAgent:
             f"Expected to find reference to {case.symbol_name} in {case.reference_file}. refs={refs}"
         )
 
+    @pytest.mark.parametrize(
+        "serena_agent",
+        [pytest.param(LanguageServerId.PYTHON, marks=get_pytest_markers(LanguageServerId.PYTHON))],
+        indirect=True,
+    )
+    def test_find_reference_locations(self, serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
+        relative_path = os.path.join("test_repo", "models.py")
+        project = serena_agent.get_active_project_or_raise()
+        line, source_line = next(
+            (line, text)
+            for line, text in enumerate(read_project_file(project, relative_path).splitlines())
+            if text.startswith("def create_user_object(")
+        )
+        expected = {"relative_path": relative_path, "line": line, "column": source_line.index("-> User") + len("-> ")}
+        tool = serena_agent.get_tool(FindReferencingSymbolsTool)
+
+        locations = json.loads(tool.apply("User", relative_path, locations_only=True))
+        assert expected in locations
+
+        send = project.get_language_server_manager_or_raise().get_language_server(relative_path).server.send
+        references = send.references
+
+        def references_with_declaration(params):
+            line, column = params["position"]["line"], params["position"]["character"]
+            declaration = {
+                "uri": params["textDocument"]["uri"],
+                "range": {"start": {"line": line, "character": column - 1}, "end": {"line": line, "character": column + 4}},
+            }
+            return [declaration, *(references(params) or [])]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(send, "references", references_with_declaration)
+            assert json.loads(tool.apply("User", relative_path, locations_only=True)) == locations
+
+        assert expected in json.loads(tool.apply("User", relative_path, include_kinds=[SymbolKind.Function], locations_only=True))
+        excluded = tool.apply(
+            "User",
+            relative_path,
+            include_kinds=[SymbolKind.Function],
+            exclude_kinds=[SymbolKind.Function],
+            locations_only=True,
+        )
+        assert json.loads(excluded) == []
+
     @pytest.mark.parametrize("serena_agent,case", FIND_DEFINING_SYMBOL_REGEX_CASES, indirect=["serena_agent"])
     def test_find_declaration(self, serena_agent: SerenaAgent, case: RegexDefiningSymbolCase) -> None:
         tool = serena_agent.get_tool(FindDeclarationTool)

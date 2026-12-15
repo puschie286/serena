@@ -809,6 +809,41 @@ class LanguageServerSymbolRetriever:
                 return symbol
         return None
 
+    def find_reference_locations(
+        self,
+        name_path: str,
+        relative_file_path: str,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> list[LanguageServerSymbolLocation]:
+        """Find the start positions of references to the given symbol."""
+        location = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path).location
+        locations: list[LanguageServerSymbolLocation] = []
+        if include_kinds is not None or exclude_kinds is not None:
+            references = self.find_referencing_symbols_by_location(location, include_kinds=include_kinds, exclude_kinds=exclude_kinds)
+            for ref in references:
+                path = ref.get_relative_path()
+                assert path is not None
+                locations.append(LanguageServerSymbolLocation(path, ref.line, ref.character))
+            return locations
+
+        if location.relative_path is None or location.line is None or location.column is None:
+            raise ValueError("Symbol location does not contain a valid position in a file")
+        lang_server = self.get_language_server(location.relative_path)
+        declaration_file = os.path.normcase(location.relative_path)
+        declaration = location.line, location.column
+        for reference in lang_server.request_references(location.relative_path, *declaration):
+            path = reference["relativePath"]
+            assert path is not None
+            start = reference["range"]["start"]
+            position = start["line"], start["character"]
+            if os.path.normcase(path) == declaration_file:
+                end = reference["range"]["end"]
+                if position == declaration or position < declaration < (end["line"], end["character"]):
+                    continue
+            locations.append(LanguageServerSymbolLocation(path, *position))
+        return locations
+
     def find_referencing_symbols(
         self,
         name_path: str,

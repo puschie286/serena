@@ -102,6 +102,8 @@ Status of the `main` branch. Changes prior to the next official version change w
 
 * Tools:
   - Fix: Tool `get_current_config` can now be called without an active project (#2332)
+  - Add `locations_only` to `find_referencing_symbols` to return project-relative paths and zero-based
+    reference positions without symbol details or code snippets.
 
 * CLI:
   - health-check: Remove the "find references" step, as it is not universally supported by language servers (#2253)
