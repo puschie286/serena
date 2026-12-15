@@ -51,6 +51,8 @@ Status of the `main` branch. Changes prior to the next official version change w
 
 * Language Servers:
   - Add opt-in ESLint findings to `get_diagnostics_for_file` for Angular projects.
+  - Detect Angular and TypeScript versions from the workspace and discover ESLint flat configs with
+    `eslint_config_path: auto`.
   - Fix: `get_diagnostics_for_file` reports when no configured language server supports the requested file.
   - Fix: C# reference lookups reflect externally edited, added, renamed, and deleted source files.
   - Fix: skip directories when discovering Astro source files (#2314)
