@@ -448,10 +448,14 @@ class _FullLanguageServerFileChangeEventDetector(_LanguageServerFileChangeEventD
 
     def get_events(self) -> list[tuple[str, FileChangeType]]:
         previous = self._source_mtimes
+        dirty_paths: set[str] = set()
         if self._change_source is not None and previous is not None:
             paths = self._change_source.drain()
-            if paths is not None and not any(self._may_affect_source_files(path, previous) for path in set(paths)):
-                return []
+            if paths is not None:
+                notified_paths = set(paths)
+                if not any(self._may_affect_source_files(path, previous) for path in notified_paths):
+                    return []
+                dirty_paths = {os.path.normcase(path) for path in notified_paths}
 
         # Reconcile the snapshot if directory notifications are unavailable, incomplete, or relevant.
         try:
@@ -468,7 +472,7 @@ class _FullLanguageServerFileChangeEventDetector(_LanguageServerFileChangeEventD
             prev_mtime = previous.get(rel_path)
             if prev_mtime is None:
                 events.append((rel_path, FileChangeType.Created))
-            elif mtime != prev_mtime:
+            elif mtime != prev_mtime or (dirty_paths and os.path.normcase(rel_path) in dirty_paths):
                 events.append((rel_path, FileChangeType.Changed))
         events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
         return events

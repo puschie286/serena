@@ -1,14 +1,17 @@
 import logging
+import os
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import psutil
 import pytest
 
 from serena.config.serena_config import LanguageServerFileSystemSyncStrategy
 from serena.ls_manager import LanguageServerManager, LanguageServerManagerInitialisationError
+from serena.util.windows_file_change_source import WindowsFileChangeSource
 from solidlsp.ls_config import LanguageServerId
 
 
@@ -257,6 +260,30 @@ def test_full_sync_strategy_scans_source_files():
     assert project.gather_source_files_calls == 1
     assert manager.sync_file_system_changes() == 0
     assert project.gather_source_files_calls == 2
+
+
+def test_directory_notification_reports_a_change_even_if_mtime_is_preserved(tmp_path, monkeypatch):
+    source = tmp_path / "Caller.cs"
+    source.write_text("class Before {}", encoding="utf-8")
+    original_stat = source.stat()
+    notifications = []
+
+    def gather_source_files(*, on_followed_link):
+        with os.scandir(tmp_path) as entries:
+            return [SimpleNamespace(rel_path=entry.name, dir_entry=entry) for entry in entries]
+
+    watcher = SimpleNamespace(drain=lambda: notifications.copy(), close=lambda: None)
+    monkeypatch.setattr(WindowsFileChangeSource, "try_create", lambda _: watcher)
+    project = SimpleNamespace(project_root=str(tmp_path), gather_source_files=gather_source_files)
+    manager = LanguageServerManager({}, _FakeLanguageServerFactory(set()), project)
+
+    source.write_text("class After_ {}", encoding="utf-8")
+    os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    assert source.stat().st_mtime_ns == original_stat.st_mtime_ns
+    notifications.append(source.name)
+    assert manager.sync_file_system_changes() == 1
+    notifications.clear()
+    assert manager.sync_file_system_changes() == 0
 
 
 def test_none_sync_strategy_does_not_scan_source_files():
