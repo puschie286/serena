@@ -137,7 +137,8 @@ ls_priorities:
 # strategy for synchronizing file-system changes made outside Serena with language servers.
 # Possible values:
 #  * unset: use the recommended strategy for reliable results (currently "full").
-#  * full: walk all project source files before symbolic operations and notify language servers of changes.
+#  * full: detect external source-file changes before symbolic operations and notify language servers.
+#      On supported local Windows volumes, directory notifications can avoid walking unchanged source files.
 #  * none: do not scan for file changes made outside Serena. Only use this for a checkout whose files
 #      are never changed or changed only through Serena; otherwise language-server results may become stale
 #      after editor, agent, git, shell or build operations.
