@@ -25,13 +25,14 @@ class TaskExecutor:
             (regardless of success, failure, or cancellation)
         """
         self._task_executor_lock = threading.Lock()
+        self._task_executor_queue_condition = threading.Condition(self._task_executor_lock)
         self._task_executor_queue: list[TaskExecutor.Task] = []
-        self._task_executor_thread = Thread(target=self._process_task_queue, name=name, daemon=True)
-        self._task_executor_thread.start()
         self._task_executor_task_index = 1
         self._task_executor_current_task: TaskExecutor.Task | None = None
         self._task_executor_last_executed_task_info: TaskExecutor.TaskInfo | None = None
         self._task_completion_callback = task_completion_callback
+        self._task_executor_thread = Thread(target=self._process_task_queue, name=name, daemon=True)
+        self._task_executor_thread.start()
 
     class Task(ToStringMixin, Generic[T]):
         def __init__(self, function: Callable[[], T], name: str, logged: bool = True, timeout: float | None = None):
@@ -46,6 +47,7 @@ class TaskExecutor:
             self.logged = logged
             self.timeout = timeout
             self._function = function
+            self._queued_at = time.perf_counter() if logged and log.isEnabledFor(logging.DEBUG) else None
 
         def _tostring_includes(self) -> list[str]:
             return ["name"]
@@ -125,18 +127,16 @@ class TaskExecutor:
 
     def _process_task_queue(self) -> None:
         while True:
-            # obtain task from the queue
-            task: TaskExecutor.Task | None = None
-            with self._task_executor_lock:
-                if len(self._task_executor_queue) > 0:
-                    task = self._task_executor_queue.pop(0)
-            if task is None:
-                time.sleep(0.1)
-                continue
+            # wait for the next task and mark it as current
+            with self._task_executor_queue_condition:
+                while not self._task_executor_queue:
+                    self._task_executor_queue_condition.wait()
+                task = self._task_executor_queue.pop(0)
+                self._task_executor_current_task = task
 
             # start task execution asynchronously
-            with self._task_executor_lock:
-                self._task_executor_current_task = task
+            if task._queued_at is not None:
+                log.debug("perf: task_queue_wait task=%s elapsed_ms=%.2f", task.name, (time.perf_counter() - task._queued_at) * 1000)
             if task.logged:
                 log.info("Starting execution of %s", task.name)
             task.start()
@@ -208,7 +208,7 @@ class TaskExecutor:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the task object, through which the task's future result can be accessed
         """
-        with self._task_executor_lock:
+        with self._task_executor_queue_condition:
             if logged:
                 task_prefix_name = f"Task-{self._task_executor_task_index}"
                 self._task_executor_task_index += 1
@@ -219,6 +219,7 @@ class TaskExecutor:
                 log.info(f"Scheduling {task_name}")
             task_obj = self.Task(function=task, name=task_name, logged=logged, timeout=timeout)
             self._task_executor_queue.append(task_obj)
+            self._task_executor_queue_condition.notify()
             return task_obj
 
     def execute_task(self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None) -> T:
