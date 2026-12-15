@@ -718,7 +718,9 @@ class LspApi(FacadeApi):
             symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
             body_line_numbers = symbol.get_body_line_numbers_or_raise()
 
-        content = symbol_retriever.get_language_server(relative_path).retrieve_full_file_content(relative_path)
+        language_server = symbol_retriever.get_language_server(relative_path)
+        with language_server.open_file(relative_path, open_in_ls=False) as file_data:
+            content = file_data.contents
         if body_line_numbers is not None:
             content = TextUtils.get_text_in_lines_range(content, *body_line_numbers)
         coords = find_text_coordinates(content, regex, require_unique=True)
