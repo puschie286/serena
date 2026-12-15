@@ -10,6 +10,8 @@ from serena.project import Project
 from serena.repl.api.lsp_api import LspApi
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.ls_types import Diagnostic, FileDiagnostics
+from solidlsp.lsp_protocol_handler.lsp_types import DiagnosticSeverity
 
 
 def _mock_language_server(ls_id: LanguageServerId) -> MagicMock:
@@ -19,7 +21,7 @@ def _mock_language_server(ls_id: LanguageServerId) -> MagicMock:
     server.is_ignored_path.side_effect = lambda relative_path, ignore_unsupported_files: (
         ignore_unsupported_files and not matcher.is_relevant_filename(relative_path)
     )
-    server.request_text_document_diagnostics.return_value = []
+    server.request_file_diagnostics.return_value = FileDiagnostics([])
     server.request_symbol_at_location.return_value = None
     return server
 
@@ -52,7 +54,7 @@ def test_get_diagnostics_rejects_unsupported_file(server_ids: tuple[LanguageServ
 
     assert relative_path in str(error.value)
     for server in servers.values():
-        server.request_text_document_diagnostics.assert_not_called()
+        server.request_file_diagnostics.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -61,15 +63,22 @@ def test_get_diagnostics_rejects_unsupported_file(server_ids: tuple[LanguageServ
 )
 def test_get_diagnostics_routes_to_supporting_language_server(relative_path: str, expected_server: LanguageServerId) -> None:
     api, servers = _diagnostics_api(LanguageServerId.CSHARP, LanguageServerId.ANGULAR, LanguageServerId.JSON)
-    location = {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}
-    diagnostic = {"message": "Unexpected token", "range": location, "code": "test-diagnostic", "source": expected_server.get_key()}
-    servers[expected_server].request_text_document_diagnostics.return_value = [{**diagnostic, "severity": 1}]
+    diagnostic: Diagnostic = {
+        "uri": f"file:///{relative_path}",
+        "message": "Unexpected token",
+        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}},
+        "severity": DiagnosticSeverity.Error,
+        "code": "test-diagnostic",
+        "source": expected_server.get_key(),
+    }
+    servers[expected_server].request_file_diagnostics.return_value = FileDiagnostics([diagnostic])
+    expected_diagnostic = {key: value for key, value in diagnostic.items() if key not in {"uri", "severity"}}
 
     result = api.get_diagnostics_for_file(relative_path, end_line=2, min_severity=1)
 
-    assert json.loads(result.represent()) == {relative_path: {"Error": {"<file>": [diagnostic]}}}
-    assert {ls_id for ls_id, server in servers.items() if server.request_text_document_diagnostics.called} == {expected_server}
-    servers[expected_server].request_text_document_diagnostics.assert_called_once_with(
+    assert json.loads(result.represent()) == {relative_path: {"Error": {"<file>": [expected_diagnostic]}}}
+    assert {ls_id for ls_id, server in servers.items() if server.request_file_diagnostics.called} == {expected_server}
+    servers[expected_server].request_file_diagnostics.assert_called_once_with(
         relative_file_path=relative_path, start_line=0, end_line=2, min_severity=1
     )
 
@@ -80,4 +89,27 @@ def test_get_diagnostics_returns_empty_result_for_supported_clean_file() -> None
     result = api.get_diagnostics_for_file("Program.cs")
 
     assert json.loads(result.represent()) == {}
-    servers[LanguageServerId.CSHARP].request_text_document_diagnostics.assert_called_once()
+    servers[LanguageServerId.CSHARP].request_file_diagnostics.assert_called_once()
+
+
+def test_get_diagnostics_reports_supplemental_status_separately() -> None:
+    api, servers = _diagnostics_api(LanguageServerId.ANGULAR)
+    relative_path = "src/app.component.html"
+    diagnostic: Diagnostic = {
+        "uri": f"file:///{relative_path}",
+        "message": "Unexpected token",
+        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}},
+        "severity": DiagnosticSeverity.Error,
+        "code": "test-diagnostic",
+        "source": "angular",
+    }
+    supplemental_message = "ESLint failed"
+    servers[LanguageServerId.ANGULAR].request_file_diagnostics.return_value = FileDiagnostics([diagnostic], [supplemental_message])
+    expected_diagnostic = {key: value for key, value in diagnostic.items() if key not in {"uri", "severity"}}
+
+    result = api.get_diagnostics_for_file(relative_path)
+
+    assert json.loads(result.represent()) == {
+        "diagnostics": {relative_path: {"Error": {"<file>": [expected_diagnostic]}}},
+        "supplemental_messages": [supplemental_message],
+    }

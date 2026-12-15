@@ -50,6 +50,7 @@ Status of the `main` branch. Changes prior to the next official version change w
     if the IDE's plugin server is not reachable.
 
 * Language Servers:
+  - Add opt-in ESLint findings to `get_diagnostics_for_file` for Angular projects.
   - Fix: `get_diagnostics_for_file` reports when no configured language server supports the requested file.
   - Fix: C# reference lookups reflect externally edited, added, renamed, and deleted source files.
   - Fix: skip directories when discovering Astro source files (#2314)
