@@ -11,6 +11,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,9 +27,9 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_types import Hover
+from solidlsp.ls_types import Hover, UnifiedSymbolInformation
 from solidlsp.ls_utils import FileUtils, PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
+from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, InitializeResult, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection
@@ -279,7 +280,7 @@ class CSharpLanguageServer(SolidLanguageServer):
         normalize_symbol_name_version = 2
         return normalize_symbol_name_version
 
-    def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
+    def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str, *, cache_original_name: bool = True) -> str:
         # Roslyn 5.5.0+ returns symbol names with type annotations:
         #  - Properties: "Name : string"
         #  - Methods: "Add(int, int) : int"
@@ -296,7 +297,7 @@ class CSharpLanguageServer(SolidLanguageServer):
         # Store original name if it was normalized
         if original_name != normalized_name:
             sel_range = symbol.get("selectionRange")
-            if sel_range:
+            if sel_range and cache_original_name:
                 start = sel_range.get("start")
                 if start and "line" in start and "character" in start:
                     line = start["line"]
@@ -797,6 +798,57 @@ class CSharpLanguageServer(SolidLanguageServer):
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 2
+
+    @override
+    def _request_implementation_symbol(
+        self, relative_file_path: str, line: int, column: int, include_body: bool
+    ) -> UnifiedSymbolInformation | None:
+        def matches_identifier(symbol: UnifiedSymbolInformation | None) -> bool:
+            return symbol is not None and self._position_matches_range(symbol["selectionRange"], line, column)
+
+        default_symbol = super()._request_implementation_symbol(relative_file_path, line, column, include_body)
+        if matches_identifier(default_symbol):
+            return default_symbol
+
+        # look for the reported implementation in another Roslyn project context
+        uri = self._resolve_file_uri(relative_file_path)
+        try:
+            result = self.server.send_request("textDocument/_vs_getProjectContexts", {"_vs_textDocument": {"uri": uri}})
+        except SolidLSPException as exc:
+            if self._is_method_not_found(exc):
+                return default_symbol
+            raise
+
+        if not isinstance(result, dict):
+            return default_symbol
+        contexts = result.get("_vs_projectContexts")
+        if not isinstance(contexts, list) or len(contexts) < 2:
+            return default_symbol
+        default_index = result.get("_vs_defaultIndex")
+        normalize_name = partial(self._normalize_symbol_name, cache_original_name=False)
+        with self._open_file_context(relative_file_path) as buffer:
+            for index in sorted(range(len(contexts)), key=lambda index: index == default_index):
+                context = contexts[index]
+                if (
+                    not isinstance(context, dict)
+                    or not isinstance(context.get("_vs_id"), str)
+                    or not isinstance(context.get("_vs_label"), str)
+                ):
+                    continue
+
+                response = self.server.send_request(
+                    "textDocument/documentSymbol", {"textDocument": {"uri": uri, "_vs_projectContext": context}}
+                )
+                raw_symbols = cast(list[DocumentSymbol] | list[SymbolInformation] | None, response)
+                if not raw_symbols:
+                    continue
+
+                document_symbols = self._convert_raw_document_symbols(raw_symbols, relative_file_path, buffer, normalize_name)
+                symbol = self._find_symbol_at_location(relative_file_path, document_symbols, line, column, include_body)
+                if matches_identifier(symbol):
+                    return symbol
+
+        return default_symbol
 
     @override
     def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:

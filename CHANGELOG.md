@@ -50,9 +50,11 @@ Status of the `main` branch. Changes prior to the next official version change w
     if the IDE's plugin server is not reachable.
 
 * Tools:
+  - Add an `include_location` option to `find_declaration` to return declaration coordinates.
   - Fix: Tool `get_current_config` can now be called without an active project (#2332)
 
 * Language Servers:
+  - Fix: find C# implementations declared only in another target framework of a multi-targeted project.
   - Fix: `get_diagnostics_for_file` reports when no configured language server supports the requested file.
   - Fix: skip directories when discovering Astro source files (#2314)
   - Fix: `find_implementations` can now find TypeScript interface implementations in Vue projects (#2218)

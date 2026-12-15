@@ -1082,6 +1082,17 @@ class TestSerenaAgent:
         )
         self._assert_symbol_info_present(serena_agent, defining_symbol)
 
+    @pytest.mark.python
+    @pytest.mark.parametrize("serena_agent", [LanguageServerId.PYTHON], indirect=True)
+    def test_find_declaration_with_location(self, serena_agent: SerenaAgent) -> None:
+        result = serena_agent.get_tool(FindDeclarationTool).apply(
+            regex=r"from \.models import Item, (User)", relative_path="test_repo/services.py", include_location=True
+        )
+
+        declaration = json.loads(result)
+        assert declaration["location"] == {"relative_path": os.path.join("test_repo", "models.py"), "line": 31, "column": 6}
+        assert self._symbol_matches_expected_name(declaration, "User")
+
     @pytest.mark.parametrize("serena_agent,case", FIND_DEFINING_SYMBOL_REGEX_ERROR_CASES, indirect=["serena_agent"])
     def test_find_declaration_error(
         self,

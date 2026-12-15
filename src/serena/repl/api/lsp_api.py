@@ -662,6 +662,7 @@ class LspApi(FacadeApi):
         containing_symbol_name_path: str | None = None,
         include_body: bool = False,
         include_info: bool = False,
+        include_location: bool = False,
     ) -> LspSymbol:
         r"""
         Finds the declaration of a symbol based on an occurrence of the symbol in a source file, specified by a regex.
@@ -675,6 +676,9 @@ class LspApi(FacadeApi):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched instead of the full file.
         :param include_body: whether to include the symbol's body in the result. Default False.
         :param include_info: whether to include additional info (hover-like). Default False.
+        :param include_location: whether to report the relative path and zero-based line and column in a nested ``location`` field.
+            The position is the start of the symbol's selection range, falling back to the start of its declaration range.
+            The column uses the language server's position encoding.
         :return: the declaring symbol
         """
         self._get_project().validate_relative_path(relative_path)
@@ -705,7 +709,12 @@ class LspApi(FacadeApi):
             )
 
         output_params = SymbolOutputParams(
-            kind=True, relative_path=True, body_location=True, include_body=include_body, include_info=include_info
+            kind=True,
+            location=include_location,
+            relative_path=True,
+            body_location=True,
+            include_body=include_body,
+            include_info=include_info,
         )
         collection_renderer = LspSymbolCollectionRenderer(self._agent, -1, output_params)
         info = self._request_info(symbol_retriever, [defining_symbol], output_params).get(defining_symbol)
