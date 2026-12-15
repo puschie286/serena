@@ -684,7 +684,7 @@ class LanguageServerSymbolRetriever:
             file_hover_lookups = 0
 
             ls = self.get_language_server(file_path)
-            with ls.open_file(file_path) as file_buffer:
+            with ls.open_file_for_reading(file_path) as file_buffer:
                 for sym in file_symbols:
                     # Check budget before starting a new hover request
                     # symbol_info_budget_seconds=0 disables the budget mechanism (the first inequality)

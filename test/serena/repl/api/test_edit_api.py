@@ -3,6 +3,7 @@ Tests for the editing facade API (backend-independent parts, without a language 
 """
 
 import os
+from codecs import BOM_UTF8
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,12 +13,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.analytics import ReplFacadeMethodUsageStats
-from serena.code_editor import CodeEditor
-from serena.config.serena_config import SerenaConfig
+from serena.code_editor import CodeEditor, LanguageServerCodeEditor
+from serena.config.serena_config import LineEnding, SerenaConfig
 from serena.project import Project
 from serena.repl.api.edit_api import SUCCESS_RESULT, EditApi, ReplacementPreview
 from serena.repl.facade import ApiScope, Facade
 from serena.symbol import PositionInFile
+from solidlsp.language_servers.csharp_language_server import CSharpLanguageServer
+from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_utils import TextUtils
 
 
@@ -224,3 +227,51 @@ def test_replace_in_files_rejects_preview_selection_for_a_different_match_range(
         api.replace_in_files(r"(?<=b = )foo", "bar", mode="regex", occurrence_ids=[preview.occurrences[0].occurrence_id])
 
     assert source.read_text(encoding="utf-8") == original_content
+
+
+@pytest.mark.parametrize(
+    ("needle", "replacement", "expected_plain", "expected_bom"),
+    [
+        ("old", "new", b"new", BOM_UTF8 + b"new"),
+        ("\ufeffold", "\ufeffnew", b"old", BOM_UTF8 + b"new"),
+        ("\ufeffold", "new", b"old", b"new"),
+        (r"\Aold", "\ufeffnew", BOM_UTF8 + b"new", BOM_UTF8 + b"old"),
+    ],
+    ids=["preserve-bom", "replace-bom", "remove-bom", "add-bom"],
+)
+def test_replace_in_files_applies_preview_to_csharp_bom_files(
+    project: Project, tmp_path: Path, needle: str, replacement: str, expected_plain: bytes, expected_bom: bytes
+) -> None:
+    project.line_ending = LineEnding.CRLF
+    plain_file = tmp_path / "a.cs"
+    bom_file = tmp_path / "b.cs"
+    plain_file.write_bytes(b"old\r\n")
+    bom_file.write_bytes(BOM_UTF8 + b"old\r\n")
+
+    language_server = MagicMock(spec=CSharpLanguageServer)
+
+    @contextmanager
+    def open_file(relative_path: str) -> Iterator[LSPFileBuffer]:
+        path = tmp_path / relative_path
+        yield LSPFileBuffer(path, path.as_uri(), "utf-8", 0, "csharp", 1, language_server, open_in_ls=False)
+
+    language_server.open_file.side_effect = open_file
+    symbol_retriever = MagicMock(project=project)
+    symbol_retriever.get_language_server.return_value = language_server
+    agent = MagicMock()
+    agent.get_active_project_or_raise.return_value = project
+    agent.get_language_backend.return_value.create_code_editor.return_value = LanguageServerCodeEditor(symbol_retriever)
+    api = EditApi(agent)
+
+    preview = api.replace_in_files(needle, replacement, mode="regex", paths_include_glob="*.cs", dry_run=True)
+    assert isinstance(preview, ReplacementPreview)
+    selected_ids = [occurrence.occurrence_id for occurrence in preview.occurrences]
+    assert plain_file.read_bytes() == b"old\r\n"
+    assert bom_file.read_bytes() == BOM_UTF8 + b"old\r\n"
+
+    result = api.replace_in_files(needle, replacement, mode="regex", paths_include_glob="*.cs", occurrence_ids=selected_ids)
+
+    assert isinstance(result, str)
+    assert f"Replaced {len(selected_ids)} occurrence(s)" in result
+    assert plain_file.read_bytes() == expected_plain + b"\r\n"
+    assert bom_file.read_bytes() == expected_bom + b"\r\n"

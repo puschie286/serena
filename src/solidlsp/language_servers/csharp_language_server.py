@@ -25,6 +25,7 @@ from solidlsp.ls import (
     LSPFileBuffer,
     RawDocumentSymbol,
     SolidLanguageServer,
+    TLookupResult,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
@@ -230,6 +231,7 @@ class CSharpLanguageServer(SolidLanguageServer):
     """
 
     _PROJECT_RELOAD_TIMEOUT = 30.0
+    _STRIP_UTF8_BOM = True
 
     @classmethod
     def supports_implementation_request(cls) -> bool:
@@ -801,6 +803,54 @@ class CSharpLanguageServer(SolidLanguageServer):
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 2
+
+    @override
+    def _use_closed_files_for_navigation(self) -> bool:
+        return self.config.has_file_system_sync and self._encoding in ("utf-8", "utf-8-sig")
+
+    @override
+    def _request_with_navigation_file(
+        self,
+        relative_file_path: str,
+        request: Callable[[LSPFileBuffer], TLookupResult],
+        file_buffer: LSPFileBuffer | None = None,
+        *,
+        retry_on_null: bool = False,
+    ) -> TLookupResult:
+        if not self._use_closed_files_for_navigation():
+            return super()._request_with_navigation_file(relative_file_path, request, file_buffer)
+
+        with self._open_file_context(relative_file_path, file_buffer=file_buffer, open_in_ls=False) as buffer:
+            if (
+                not buffer.is_open_in_ls
+                and buffer.abs_path.is_relative_to(self.repository_root_path)
+                and buffer.abs_path.suffix.lower() == ".cs"
+                and buffer.uses_configured_disk_encoding
+            ):
+                try:
+                    result = request(buffer)
+                except SolidLSPException as exc:
+                    if not self._is_missing_navigation_document(exc):
+                        raise
+                else:
+                    # Roslyn can report an unopened loose file as a null definition response.
+                    if result is not None or not retry_on_null:
+                        return result
+
+            buffer.ensure_open_in_ls()
+            return request(buffer)
+
+    @staticmethod
+    def _is_missing_navigation_document(exc: SolidLSPException) -> bool:
+        error = exc.cause
+        if not isinstance(error, LSPError):
+            return False
+        message = str(error)
+        return (
+            "Document is null when it was required" in message
+            or "Unable to create request context" in message
+            or ("Unexpected null" in message and "FindAllReferencesHandler.cs" in message)
+        )
 
     @override
     def notify_watched_file_changes(self, params: DidChangeWatchedFilesParams, events: Sequence[tuple[str, FileChangeType]]) -> None:

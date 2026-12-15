@@ -925,15 +925,13 @@ class MultiFileReplacement:
         :raises ValueError: if a file's content changed such that a selected occurrence no longer resolves
             (the file is then not modified)
         """
-        from serena.code_editor import EditedFileContext
-
         occurrences_by_file: dict[str, list[ReplacementOccurrence]] = {}
         for occ in occurrences:
             occurrences_by_file.setdefault(occ.relative_path, []).append(occ)
 
         for path, file_occurrences in occurrences_by_file.items():
-            with EditedFileContext(path, code_editor) as context:
-                original_content = context.get_original_content()
+            with code_editor.edited_file_context(path) as edited_file:
+                original_content = edited_file.get_contents_for_save()
                 if original_content != self._contents[path]:
                     # the editor's view differs from what was scanned (e.g. line-ending normalization);
                     # re-derive the occurrences from the authoritative content and re-validate by id
@@ -947,7 +945,7 @@ class MultiFileReplacement:
                             f"The content of {path} changed while replacing (occurrence {e} no longer resolves); "
                             f"the file was NOT modified. Re-run with dry_run=True for current ids."
                         ) from e
-                context.set_updated_content(self._replacer.apply_to_content(original_content, file_occurrences))
+                edited_file.set_contents_for_save(self._replacer.apply_to_content(original_content, file_occurrences))
 
         return MultiFileReplacementResult({path: len(occs) for path, occs in occurrences_by_file.items()})
 

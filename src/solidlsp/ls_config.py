@@ -1293,6 +1293,8 @@ class LanguageServerConfig:
     The default retains the historical behaviour; applications embedding SolidLSP are expected to pass the
     trust status they have determined for the project.
     """
+    has_file_system_sync: bool = False
+    """Whether the caller synchronizes disk changes before workspace lookups."""
 
     @classmethod
     def from_dict(cls, env: dict) -> Self:

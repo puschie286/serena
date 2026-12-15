@@ -497,13 +497,19 @@ class FileUtils:
 
         Raises FileNotFoundError if the file does not exist.
         """
+        text, _ = FileUtils.read_file_with_decoding_status(file_path, encoding)
+        return text
+
+    @staticmethod
+    def read_file_with_decoding_status(file_path: str, encoding: str) -> tuple[str, bool]:
+        """Return the decoded text and whether the supplied encoding decoded it successfully."""
         if not os.path.exists(file_path):
             log.error(f"Failed to read '{file_path}': File does not exist.")
             raise FileNotFoundError(f"File read '{file_path}' failed: File does not exist.")
         try:
             try:
                 with open(file_path, encoding=encoding) as inp_file:
-                    return inp_file.read()
+                    return inp_file.read(), True
             except UnicodeDecodeError as ude:
                 results = charset_normalizer.from_path(file_path)
                 match = results.best()
@@ -514,7 +520,7 @@ class FileUtils:
                     # Decoding the raw bytes bypasses the universal-newline translation that the
                     # open() call above applies, so normalize explicitly to keep both paths equivalent.
                     decoded = match.raw.decode(match.encoding)
-                    return decoded.replace("\r\n", "\n").replace("\r", "\n")
+                    return decoded.replace("\r\n", "\n").replace("\r", "\n"), False
                 raise ude
         except Exception as exc:
             log.error(f"Failed to read '{file_path}' with encoding '{encoding}': {exc}")
