@@ -436,6 +436,31 @@ def test_replace_body(test_case: ReplaceBodyTest, snapshot: SnapshotAssertion):
     test_case.run_test(content_after_ground_truth=snapshot)
 
 
+@pytest.mark.csharp
+def test_replace_csharp_body_after_external_edit(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    shutil.copytree(get_repo_path(LanguageServerId.CSHARP), repo_root)
+    relative_path = str(Path("Services") / "ConsoleGreeter.cs")
+    file_path = repo_root / relative_path
+    original_body = 'public string FormatGreeting(string name) => $"Hello, {name}!";'
+    original = f"namespace TestProject.Services; public class ConsoleGreeter : IGreeter {{ {original_body} }}\n"
+    file_path.write_text(original, encoding="utf-8-sig")
+    shifted = original.replace(original_body, "/* External edit */ " + original_body, 1)
+    replacement = "public string FormatGreeting(string name) => name;"
+
+    with project_with_ls_context(LanguageServerId.CSHARP, str(repo_root)) as project:
+        retriever = LanguageServerSymbolRetriever(project)
+        symbol = retriever.find_unique("FormatGreeting", within_relative_path=relative_path)
+        assert symbol.body == original_body
+
+        file_path.write_text(shifted, encoding="utf-8-sig")
+        # A lookup without file sync can cache the old range against the updated file.
+        retriever.find_unique("FormatGreeting", within_relative_path=relative_path)
+        LanguageServerCodeEditor(retriever).replace_body("FormatGreeting", relative_path, replacement)
+
+    assert file_path.read_text(encoding="utf-8") == "\ufeff" + shifted.replace(original_body, replacement, 1)
+
+
 NIX_ATTR_REPLACEMENT = """c = 3;"""
 
 

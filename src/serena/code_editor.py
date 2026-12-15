@@ -13,6 +13,7 @@ from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClient, Serv
 from serena.symbol import JetBrainsSymbol, LanguageServerSymbol, LanguageServerSymbolRetriever, PositionInFile, Symbol
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import LSPFileBuffer
+from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
 
 from .project import Project
@@ -39,6 +40,13 @@ class CodeEditor(Generic[TSymbol], ABC):
             """
             :return: the contents of the file.
             """
+
+        def get_contents_for_save(self) -> str:
+            return self.get_contents()
+
+        def set_contents_for_save(self, contents: str) -> None:
+            """Set contents in the same representation returned by `get_contents_for_save`."""
+            self.set_contents(contents)
 
         @abstractmethod
         def set_contents(self, contents: str) -> None:
@@ -93,7 +101,7 @@ class CodeEditor(Generic[TSymbol], ABC):
 
     def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
         abs_path = os.path.join(self.project_root, edited_file.relative_path)
-        new_contents = edited_file.get_contents()
+        new_contents = edited_file.get_contents_for_save()
         write_file_atomic(abs_path, new_contents, encoding=self.encoding, newline=self.newline)
 
     @abstractmethod
@@ -317,6 +325,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         def get_contents(self) -> str:
             return self._file_buffer.contents
 
+        def get_contents_for_save(self) -> str:
+            return self._file_buffer.get_contents_for_save()
+
+        def set_contents_for_save(self, contents: str) -> None:
+            self._file_buffer.set_contents_for_save(contents)
+
         def set_contents(self, contents: str) -> None:
             self._file_buffer.contents = contents
 
@@ -341,6 +355,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         return lang_server.language_server.retrieve_full_file_content(relative_path)
 
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> LanguageServerSymbol:
+        lang_server = self._get_language_server(relative_file_path)
+        if lang_server.ls_id == LanguageServerId.CSHARP and lang_server.config.has_file_system_sync:
+            with lang_server.open_file(relative_file_path):
+                lang_server.invalidate_document_symbols(relative_file_path)
+                return self._symbol_retriever.find_unique(name_path, within_relative_path=relative_file_path)
         return self._symbol_retriever.find_unique(name_path, within_relative_path=relative_file_path)
 
     def _relative_path_from_uri(self, uri: str) -> str:

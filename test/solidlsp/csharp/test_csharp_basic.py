@@ -15,7 +15,7 @@ from solidlsp.language_servers.csharp_language_server import (
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import SymbolUtils
-from test.conftest import find_identifier_position, get_repo_path, ls_has_verified_implementation_support
+from test.conftest import find_identifier_position, get_repo_path, ls_has_verified_implementation_support, project_with_explicit_ls_context
 from test.solidlsp.conftest import format_symbol_for_assert, has_malformed_name, request_all_symbols
 
 
@@ -380,6 +380,60 @@ class TestCSharpSolutionProjectOpening:
                 f"Found malformed symbols: {[format_symbol_for_assert(sym) for sym in malformed_symbols]}",
                 pytrace=False,
             )
+
+
+@pytest.mark.csharp
+def test_closed_navigation_opens_loose_and_non_utf8_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep normal C# navigation closed and open documents that require client-supplied text."""
+    (tmp_path / "TestProject.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk">'
+        "<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>"
+        '<ItemGroup><Compile Remove="Loose.cs" /></ItemGroup>'
+        "</Project>",
+        encoding="utf-8",
+    )
+    body = " { private void Target() {} private void Caller() { Target(); } private void Unused() {} }"
+    loaded_source = "class Loaded" + body
+    loose_source = "class Loose" + body
+    non_utf8_source = "class NonUtf8" + body + " // café"
+    (tmp_path / "Loaded.cs").write_text(loaded_source, encoding="utf-8")
+    (tmp_path / "Loose.cs").write_text(loose_source, encoding="utf-8")
+    (tmp_path / "NonUtf8.cs").write_bytes(non_utf8_source.encode("cp1252"))
+
+    with project_with_explicit_ls_context(LanguageServerId.CSHARP, str(tmp_path)) as project:
+        ls = project.get_language_server_manager_or_raise().get_language_server("Loaded.cs")
+        messages = []
+        send_payload = ls.server._send_payload
+        document_methods = {"textDocument/didOpen", "textDocument/definition", "textDocument/didClose", "textDocument/references"}
+
+        def record_message(payload):
+            method = payload.get("method")
+            if method in document_methods:
+                messages.append(method)
+            send_payload(payload)
+
+        monkeypatch.setattr(ls.server, "_send_payload", record_message)
+
+        def assert_definition(path: str, source: str, expected_methods: list[str]) -> None:
+            messages.clear()
+            definitions = ls.request_definition(path, 0, source.rindex("Target"))
+            assert [
+                (definition["relativePath"], definition["range"]["start"]["line"], definition["range"]["start"]["character"])
+                for definition in definitions
+            ] == [(path, 0, source.index("Target"))]
+            assert messages == expected_methods
+
+        assert_definition("Loaded.cs", loaded_source, ["textDocument/definition"])
+        assert_definition(
+            "Loose.cs",
+            loose_source,
+            ["textDocument/definition", "textDocument/didOpen", "textDocument/definition", "textDocument/didClose"],
+        )
+        assert_definition("NonUtf8.cs", non_utf8_source, ["textDocument/didOpen", "textDocument/definition", "textDocument/didClose"])
+
+        messages.clear()
+        assert ls.request_references("Loaded.cs", 0, loaded_source.index("Unused")) == []
+        assert messages == ["textDocument/references"]
 
 
 @pytest.mark.csharp

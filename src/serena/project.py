@@ -13,6 +13,7 @@ from sensai.util.logging import LogTime
 from sensai.util.string import TextBuilder, ToStringMixin
 
 from serena.config.serena_config import (
+    LanguageServerFileSystemSyncStrategy,
     ProjectConfig,
     ProjectConfigAutoGenerationMode,
     SerenaConfig,
@@ -749,6 +750,7 @@ class Project(ToStringMixin):
                 ls_specific_settings=ls_specific_settings,
                 trace_lsp_communication=self.serena_config.trace_lsp_communication,
                 is_project_trusted=is_trusted,
+                has_file_system_sync=self.ls_file_system_sync_strategy == LanguageServerFileSystemSyncStrategy.FULL,
             )
             self.language_server_manager = LanguageServerManager.from_languages(self.project_config.language_servers, factory, self)
             return self.language_server_manager

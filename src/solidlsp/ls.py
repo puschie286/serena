@@ -11,12 +11,12 @@ import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from time import monotonic, perf_counter, sleep
-from typing import Any, Self, Union, cast
+from typing import Any, Self, TypeVar, Union, cast
 
 import pathspec
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString
@@ -84,6 +84,8 @@ mark_used(
 _debug_enabled = log.isEnabledFor(logging.DEBUG)
 """Serves as a flag that triggers additional computation when debug logging is enabled."""
 
+TLookupResult = TypeVar("TLookupResult")
+
 
 @dataclasses.dataclass(kw_only=True)
 class ReferenceInSymbol:
@@ -120,6 +122,8 @@ class LSPFileBuffer:
         self.language_id = language_id
         self.ref_count = ref_count
         self.encoding = encoding
+        self._had_utf8_bom = False
+        self._uses_configured_disk_encoding = False
         self._content_hash: str | None = None
         self._is_open_in_ls = False
         if open_in_ls:
@@ -131,9 +135,7 @@ class LSPFileBuffer:
         If it is already open, make sure the language server has the latest contents of the file.
         """
         if not self._is_open_in_ls:
-            self._is_open_in_ls = True
             current_contents = self.contents
-            self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
             self.language_server.server.notify.did_open_text_document(
                 {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                     LSPConstants.TEXT_DOCUMENT: {
@@ -144,6 +146,8 @@ class LSPFileBuffer:
                     }
                 }
             )
+            self._is_open_in_ls = True
+            self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
         else:
             # file already open: check if contents have changed and notify if so
             current_contents = self.contents
@@ -186,6 +190,10 @@ class LSPFileBuffer:
         """
         self._open_in_ls()
 
+    @property
+    def is_open_in_ls(self) -> bool:
+        return self._is_open_in_ls
+
     def _invalidate_cached_data(self, mtime: float | None = None) -> float | None:
         """
         Invalidates cached data (file contents, hash) if the file was modified since it was read
@@ -205,7 +213,8 @@ class LSPFileBuffer:
         self._invalidate_cached_data(file_modified_date)
         if self._contents is None:
             self._read_file_modified_date = file_modified_date
-            self._contents = FileUtils.read_file(str(self.abs_path), self.encoding)
+            contents, self._uses_configured_disk_encoding = FileUtils.read_file_with_decoding_status(str(self.abs_path), self.encoding)
+            self._contents = self._extract_utf8_bom(contents)
             self._content_hash = None
         return self._contents
 
@@ -219,6 +228,26 @@ class LSPFileBuffer:
         """
         self._contents = new_contents
         self._content_hash = None
+        self._uses_configured_disk_encoding = False
+
+    @property
+    def uses_configured_disk_encoding(self) -> bool:
+        """Whether the current buffer was read using its configured encoding."""
+        _ = self.contents
+        return self._uses_configured_disk_encoding
+
+    def get_contents_for_save(self) -> str:
+        """Return the file text with any BOM kept separately from the buffer text restored."""
+        contents = self.contents
+        return "\ufeff" + contents if self._had_utf8_bom else contents
+
+    def set_contents_for_save(self, contents: str) -> None:
+        """Set file text, including any leading BOM in its disk representation."""
+        self.contents = self._extract_utf8_bom(contents)
+
+    def _extract_utf8_bom(self, contents: str) -> str:
+        self._had_utf8_bom = self.language_server._STRIP_UTF8_BOM and self.encoding.lower() == "utf-8" and contents.startswith("\ufeff")
+        return contents[1:] if self._had_utf8_bom else contents
 
     @property
     def content_hash(self) -> str:
@@ -357,6 +386,7 @@ class SolidLanguageServer(ABC):
     High-level abstraction for language server interaction, which wraps the underlying low-level LSP interface
     """
 
+    _STRIP_UTF8_BOM = False
     CACHE_FOLDER_NAME = "cache"
     RAW_DOCUMENT_SYMBOLS_CACHE_VERSION = 1
     """
@@ -1501,6 +1531,24 @@ class SolidLanguageServer(ABC):
             with self.open_file(relative_file_path, open_in_ls=open_in_ls) as fb:
                 yield fb
 
+    def _use_closed_files_for_navigation(self) -> bool:
+        return False
+
+    def open_file_for_reading(self, relative_file_path: str) -> AbstractContextManager[LSPFileBuffer]:
+        """Provide source text for a read-only operation."""
+        return self.open_file(relative_file_path, open_in_ls=not self._use_closed_files_for_navigation())
+
+    def _request_with_navigation_file(
+        self,
+        relative_file_path: str,
+        request: Callable[[LSPFileBuffer], TLookupResult],
+        file_buffer: LSPFileBuffer | None = None,
+        *,
+        retry_on_null: bool = False,
+    ) -> TLookupResult:
+        with self._open_file_context(relative_file_path, file_buffer=file_buffer) as buffer:
+            return request(buffer)
+
     def insert_text_at_position(self, relative_file_path: str, line: int, column: int, text_to_be_inserted: str) -> ls_types.Position:
         """
         Insert text at the given line and column in the given file and return
@@ -1583,6 +1631,8 @@ class SolidLanguageServer(ABC):
         return self.server.send.definition(definition_params)
 
     class SymbolLocationRequest(ABC):
+        _retry_on_null = False
+
         def __init__(
             self,
             language_server: "SolidLanguageServer",
@@ -1603,18 +1653,20 @@ class SolidLanguageServer(ABC):
             self._ensure_server_started()
 
             t0 = perf_counter() if _debug_enabled else None
-            # arm indexing tracking before didOpen so that the subsequent wait can
-            # observe the indexing progress triggered by opening the file
-            self.language_server._pre_open_for_cross_file_references()
-            with self.language_server.open_file(self.relative_file_path):
+
+            def send(_: LSPFileBuffer) -> object | None:
                 self.language_server._wait_for_cross_file_references_if_needed()
                 try:
-                    response = self.send_request()
+                    return self.send_request()
                 except Exception as e:
                     mapped_exception = self.map_exception(e)
                     if mapped_exception is not None:
                         raise mapped_exception from e
                     raise
+
+            # arm indexing tracking before opening the file for servers that require it
+            self.language_server._pre_open_for_cross_file_references()
+            response = self.language_server._request_with_navigation_file(self.relative_file_path, send, retry_on_null=self._retry_on_null)
 
             result = self.normalize_response(response)
             if t0 is not None:
@@ -1686,6 +1738,8 @@ class SolidLanguageServer(ABC):
             return
 
     class DefinitionLocationRequest(SymbolLocationRequest):
+        _retry_on_null = True
+
         def __init__(
             self,
             language_server: "SolidLanguageServer",
@@ -1779,6 +1833,8 @@ class SolidLanguageServer(ABC):
             self._has_waited_for_cross_file_references = True
 
     class ImplementationLocationRequest(DefinitionLocationRequest):
+        _retry_on_null = False
+
         def __init__(self, language_server: "SolidLanguageServer", relative_file_path: str, line: int, column: int) -> None:
             super().__init__(
                 language_server,
@@ -1877,7 +1933,7 @@ class SolidLanguageServer(ABC):
         """
         if os.path.isabs(file_path):
             file_path = os.path.relpath(file_path, self.repository_root_path)
-        with self.open_file(file_path) as file_data:
+        with self.open_file_for_reading(file_path) as file_data:
             return file_data.contents
 
     def retrieve_content_around_line(
@@ -1995,7 +2051,7 @@ class SolidLanguageServer(ABC):
         Gets the raw document symbols for the given file, either from the cache or by querying the language server.
 
         :param relative_file_path: the relative path of the file for which to retrieve the raw document symbols.
-        :param file_data: the file data buffer, if already opened. If None, the file will be opened in this method.
+        :param file_data: an optional existing file buffer to reuse.
         :return: the list of root symbols in the file
         """
 
@@ -2055,10 +2111,12 @@ class SolidLanguageServer(ABC):
         :param file_data: the file data buffer, if already opened. If None, the file will be opened in this method.
         :return: the list of root symbols in the file.
         """
-        with self._open_file_context(relative_file_path, file_buffer=file_data):
+
+        def send(_: LSPFileBuffer) -> list[SymbolInformation] | list[DocumentSymbol] | None:
             log.debug(f"Requesting document symbols for {relative_file_path} from the Language Server")
-            response = self.server.send.document_symbol({"textDocument": {"uri": self._resolve_file_uri(relative_file_path)}})
-            return response
+            return self.server.send.document_symbol({"textDocument": {"uri": self._resolve_file_uri(relative_file_path)}})
+
+        return self._request_with_navigation_file(relative_file_path, send, file_buffer=file_data)
 
     def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
         """
@@ -2081,6 +2139,13 @@ class SolidLanguageServer(ABC):
         """
         # the default implementation does not change the name
         return symbol["name"]
+
+    def invalidate_document_symbols(self, relative_file_path: str) -> None:
+        """Invalidate the raw and processed symbol entries for this exact path."""
+        if self._raw_document_symbols_cache.pop(relative_file_path, None) is not None:
+            self._raw_document_symbols_cache_is_modified = True
+        if self._document_symbols_cache.pop(relative_file_path, None) is not None:
+            self._document_symbols_cache_is_modified = True
 
     def request_document_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer | None = None) -> DocumentSymbols:
         """
@@ -2457,8 +2522,7 @@ class SolidLanguageServer(ABC):
         :param file_buffer: The file buffer to use for the request. If not provided, the file will be read from disk.
             Can be used for optimizing number of file reads in downstream code
         """
-        with self._open_file_context(relative_file_path, file_buffer=file_buffer) as fb:
-            return self._request_hover(fb, line, column)
+        return self._request_with_navigation_file(relative_file_path, lambda buffer: self._request_hover(buffer, line, column), file_buffer)
 
     def _request_hover(self, file_buffer: LSPFileBuffer, line: int, column: int) -> ls_types.Hover | None:
         """
@@ -2523,7 +2587,7 @@ class SolidLanguageServer(ABC):
     ) -> SymbolBody:
         if factory is None:
             assert "relativePath" in symbol["location"]
-            with self._open_file_context(symbol["location"]["relativePath"]) as f:  # type: ignore
+            with self.open_file_for_reading(symbol["location"]["relativePath"]) as f:  # type: ignore
                 factory = SymbolBodyFactory(f)
 
         return factory.create_symbol_body(symbol)
@@ -2576,7 +2640,7 @@ class SolidLanguageServer(ABC):
             ref_line = ref["range"]["start"]["line"]
             ref_col = ref["range"]["start"]["character"]
 
-            with self.open_file(ref_path) as file_data:
+            with self.open_file_for_reading(ref_path) as file_data:
                 body_factory = SymbolBodyFactory(file_data)
 
                 # Get the containing symbol for this reference
@@ -2729,13 +2793,9 @@ class SolidLanguageServer(ABC):
         :param include_body: Whether to include the body of the symbol in the result.
         :return: The container symbol (if found) or None.
         """
-        # checking if the line is empty, unfortunately ugly and duplicating code, but I don't want to refactor
-        with self.open_file(relative_file_path):
-            absolute_file_path = os.path.join(self.repository_root_path, relative_file_path)
-            if self._path_contains_dots(relative_file_path):
-                absolute_file_path = str(pathlib.Path(absolute_file_path).resolve())
-            content = FileUtils.read_file(absolute_file_path, self._encoding)
-            if content.split("\n")[line].strip() == "":
+        with self.open_file_for_reading(relative_file_path) as file_buffer:
+            absolute_file_path = str(file_buffer.abs_path)
+            if not file_buffer.contents.split("\n")[line].strip():
                 log.error(f"Passing empty lines to request_container_symbol is currently not supported, {relative_file_path=}, {line=}")
                 return None
 
@@ -3342,17 +3402,18 @@ class SolidLanguageServer(ABC):
 
         direction = "subtypes" if subtypes else "supertypes"
         related_items: list[TypeHierarchyItem] = []
+
+        def find_related(_: LSPFileBuffer) -> None:
+            prepared = self.server.send.prepare_type_hierarchy(self._create_text_document_position_params(relative_file_path, line, column))
+            for item in prepared or []:
+                if subtypes:
+                    found = self.server.send.type_hierarchy_subtypes({"item": item})
+                else:
+                    found = self.server.send.type_hierarchy_supertypes({"item": item})
+                related_items.extend(found or [])
+
         try:
-            with self.open_file(relative_file_path):
-                prepared = self.server.send.prepare_type_hierarchy(
-                    self._create_text_document_position_params(relative_file_path, line, column)
-                )
-                for item in prepared or []:
-                    if subtypes:
-                        found = self.server.send.type_hierarchy_subtypes({"item": item})
-                    else:
-                        found = self.server.send.type_hierarchy_supertypes({"item": item})
-                    related_items.extend(found or [])
+            self._request_with_navigation_file(relative_file_path, find_related)
         except SolidLSPException as e:
             if not self._is_method_not_found(e):
                 raise

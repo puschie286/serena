@@ -32,6 +32,8 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
+from solidlsp.ls_config import LanguageServerId
+from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
@@ -402,6 +404,16 @@ class LspApi(FacadeApi):
 
     # read operations
 
+    def _sync_csharp_navigation(self, relative_path: str | None = None) -> None:
+        project = self._get_project()
+        if LanguageServerId.CSHARP not in project.project_config.language_servers:
+            return
+        if relative_path and os.path.isfile(os.path.join(project.project_root, relative_path)):
+            manager = project.get_language_server_manager_or_raise()
+            if manager.get_language_server(relative_path).ls_id != LanguageServerId.CSHARP:
+                return
+        project.ls_sync_file_system_changes()
+
     @facade_method(uses_project_server=True, corresponding_tool=GetSymbolsOverviewTool)
     def get_symbols_overview(self, relative_path: str, depth: int = -1, max_answer_chars: int = -1) -> LspSymbolCollection:
         """
@@ -415,9 +427,8 @@ class LspApi(FacadeApi):
             Default (-1) results in a language specific choice: 1 for java and kotlin and 0 for other languages
         :return: the top-level symbols of the file
         """
-        # Note: file system sync not required (relevant file is opened in the language server explicitly)
-
         self._get_project().validate_relative_path(relative_path)
+        self._sync_csharp_navigation(relative_path)
 
         if depth == -1:
             depth = 1 if relative_path.endswith((".java", ".kt")) else 0
@@ -502,10 +513,9 @@ class LspApi(FacadeApi):
              which allows refining the search. -1 (default) means no limit. Set to 1 to search for a unique symbol.
         :return: the symbols (with locations) matching the name path pattern
         """
-        # Note: file system sync not required; the symbol finder opens all relevant source files explicitly in the case of changes
-
         if relative_path:
             self._get_project().validate_relative_path(relative_path)
+        self._sync_csharp_navigation(relative_path)
 
         if include_body:
             depth = 0  # ignore user-specified depth if include_body is True
@@ -568,6 +578,8 @@ class LspApi(FacadeApi):
         # file system sync needed for case where symbol finder does not perform a global search, updating everything
         if relative_path:
             self._get_project().ls_sync_file_system_changes()
+        else:
+            self._sync_csharp_navigation()
 
         symbol_retriever = self._create_symbol_retriever()
         references = symbol_retriever.find_referencing_symbols(
@@ -691,17 +703,17 @@ class LspApi(FacadeApi):
         symbol_retriever = self._create_symbol_retriever()
 
         # find relevant location for lookup
-        editor = self._create_ls_code_editor(symbol_retriever)
-        if not containing_symbol_name_path:
-            content = editor.read_file(relative_path)
-            coords = find_text_coordinates(content, regex, require_unique=True)
-            assert coords is not None
-        else:
+        body_line_numbers = None
+        if containing_symbol_name_path:
             symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
             body_line_numbers = symbol.get_body_line_numbers_or_raise()
-            content = editor.read_file(relative_path, lines=body_line_numbers)
-            coords = find_text_coordinates(content, regex, require_unique=True)
-            assert coords is not None
+
+        content = symbol_retriever.get_language_server(relative_path).retrieve_full_file_content(relative_path)
+        if body_line_numbers is not None:
+            content = TextUtils.get_text_in_lines_range(content, *body_line_numbers)
+        coords = find_text_coordinates(content, regex, require_unique=True)
+        assert coords is not None
+        if body_line_numbers is not None:
             coords.line += body_line_numbers[0]
 
         # retrieve declaration

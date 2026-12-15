@@ -10,17 +10,37 @@ import json
 import os
 import shutil
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from serena.agent import SerenaAgent
+from serena.code_editor import LanguageServerCodeEditor
 from serena.project import Project
-from serena.tools import FindReferencingSymbolsTool, FindSymbolTool
+from serena.repl.api.lsp_api import LspApi
+from serena.symbol import LanguageServerSymbolRetriever
+from serena.tools import FindDeclarationTool, FindReferencingSymbolsTool, FindSymbolTool
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_utils import PathUtils
 from test.conftest import agent_for_project_context, find_identifier_position, get_repo_path
 
 pytestmark = pytest.mark.python
+
+
+@pytest.mark.parametrize(("relative_path", "language"), [("Module.cs", LanguageServerId.CSHARP), ("module.py", LanguageServerId.PYTHON)])
+def test_symbol_overview_syncs_only_the_csharp_lookup_in_a_mixed_project(tmp_path, relative_path, language):
+    (tmp_path / relative_path).touch()
+    agent = Mock()
+    project = agent.get_active_project_or_raise.return_value
+    project.project_root = str(tmp_path)
+    project.project_config.language_servers = [LanguageServerId.PYTHON, LanguageServerId.CSHARP]
+    manager = project.get_language_server_manager_or_raise.return_value
+    server = manager.get_language_server.return_value
+    server.ls_id = language
+    server.request_overview.return_value = {relative_path: []}
+
+    assert len(LspApi(agent).get_symbols_overview(relative_path)) == 0
+    assert project.ls_sync_file_system_changes.call_count == int(language == LanguageServerId.CSHARP)
 
 
 class FileSystemSyncTestCase:
@@ -198,7 +218,7 @@ def test_find_symbol_tool_reflects_external_change_to_open_buffer(tmp_path):
 
 
 @pytest.mark.csharp
-def test_new_csharp_file_is_folded_into_compilation(tmp_path):
+def test_new_csharp_file_is_folded_into_compilation(tmp_path, monkeypatch):
     """
     Regression test for oraios/serena#1961: a .cs file created after the project has already
     been indexed used to stay a standalone Miscellaneous Files document to Roslyn, since the
@@ -223,48 +243,77 @@ def test_new_csharp_file_is_folded_into_compilation(tmp_path):
         callers = {new_file_abs.resolve(), renamed.resolve()}
 
         def caller_locations() -> set[tuple[Path, int, int]]:
-            with ls.open_file(definition_path):
-                references = ls._send_references_request(definition_path, definition_line, definition_column)
+            messages.clear()
+            raw_responses.clear()
+            ls.request_references(definition_path, definition_line, definition_column)
+            assert "textDocument/references" in messages
+            assert not {"textDocument/didOpen", "textDocument/didClose"}.intersection(messages)
+            (references,) = raw_responses
             return {
                 (path, ref["range"]["start"]["line"], ref["range"]["start"]["character"])
                 for ref in references or []
                 if (path := Path(PathUtils.uri_to_path(ref["uri"])).resolve()) in callers
             }
 
-        source = (
-            "using TestProject.Models;\n\n"
-            "namespace TestProject;\n\n"
-            "public class UsesPerson\n"
-            "{\n"
-            "    public Person Get() => new Person();\n"
-            "}\n"
-        )
-        new_file_abs.write_text(source, encoding="utf-8")
+        messages = []
+        raw_responses = []
+        declaration_positions = []
+        send_payload = ls.server._send_payload
+        send_references = ls._send_references_request
+
+        def record_message(payload):
+            messages.append(payload.get("method"))
+            if payload.get("method") == "textDocument/definition":
+                declaration_positions.append(payload["params"]["position"])
+            send_payload(payload)
+
+        def record_references(relative_path, line, column):
+            result = send_references(relative_path, line, column)
+            raw_responses.append(result)
+            return result
+
+        monkeypatch.setattr(ls.server, "_send_payload", record_message)
+        monkeypatch.setattr(ls, "_send_references_request", record_references)
+
+        source = "using TestProject.Models; namespace TestProject; public class UsesPerson { public Person Get() => new Person(); }\n"
+        assert not caller_locations()
+        new_file_abs.write_text(source, encoding="utf-8-sig")
         assert project.ls_sync_file_system_changes() == 1, "expected exactly one Created event"
+        columns = {source.index("Person Get"), source.rindex("Person")}
+        assert caller_locations() == {(new_file_abs.resolve(), 0, column) for column in columns}
 
         diagnostics = ls.request_text_document_diagnostics(new_file_rel, min_severity=4)
-        messages = [d["message"] for d in diagnostics]
+        diagnostic_messages = [d["message"] for d in diagnostics]
 
-        assert not any("unnecessary" in m.lower() for m in messages), (
+        assert not any("unnecessary" in m.lower() for m in diagnostic_messages), (
             f"new file was analyzed as a standalone document instead of being folded into the "
-            f"already-loaded project (phantom 'using directive is unnecessary'): {messages}"
+            f"already-loaded project (phantom 'using directive is unnecessary'): {diagnostic_messages}"
         )
-        assert any("Person" in m and "name" in m for m in messages), (
+        assert any("Person" in m and "name" in m for m in diagnostic_messages), (
             f"expected the real compiler diagnostic for the missing Person(name, age, email) "
-            f"argument, which only fires once the file is actually part of the compilation: {messages}"
+            f"argument, which only fires once the file is actually part of the compilation: {diagnostic_messages}"
         )
 
-        declaration = source.splitlines()[6]
-        columns = {declaration.index("Person"), declaration.rindex("Person")}
-        assert caller_locations() == {(new_file_abs.resolve(), 6, column) for column in columns}
+        messages.clear()
+        declaration = json.loads(agent.get_tool(FindDeclarationTool).apply(new_file_rel, r"new (Person)\("))
+        assert Path(declaration["relative_path"]) == Path(definition_path)
+        assert declaration_positions == [{"line": 0, "character": source.rindex("Person")}]
+        assert not {"textDocument/didOpen", "textDocument/didClose"}.intersection(messages)
 
-        new_file_abs.write_text("\n" + source, encoding="utf-8")
+        editor = LanguageServerCodeEditor(LanguageServerSymbolRetriever(project))
+        with editor.edited_file_context(new_file_rel) as edited_file:
+            edited_file.set_contents("\n\n" + source)
+        assert new_file_abs.read_text(encoding="utf-8") == "\ufeff\n\n" + source
+        assert caller_locations() == {(new_file_abs.resolve(), 2, column) for column in columns}
+        assert project.ls_sync_file_system_changes() == 1, "expected exactly one Changed event from Serena's edit"
+
+        new_file_abs.write_text("\n" + source, encoding="utf-8-sig")
         assert project.ls_sync_file_system_changes() == 1, "expected exactly one Changed event"
-        assert caller_locations() == {(new_file_abs.resolve(), 7, column) for column in columns}
+        assert caller_locations() == {(new_file_abs.resolve(), 1, column) for column in columns}
 
         new_file_abs.rename(renamed)
         assert project.ls_sync_file_system_changes() == 2, "expected Created and Deleted events"
-        assert caller_locations() == {(renamed.resolve(), 7, column) for column in columns}
+        assert caller_locations() == {(renamed.resolve(), 1, column) for column in columns}
 
         renamed.unlink()
         assert project.ls_sync_file_system_changes() == 1, "expected exactly one Deleted event"
