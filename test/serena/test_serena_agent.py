@@ -1146,11 +1146,11 @@ class TestSerenaAgent:
         with monkeypatch.context() as trace:
             trace.setattr(server, "_trace_log_fn", record_message)
             result = serena_agent.get_tool(FindDeclarationTool).apply(
-                regex=r"from \.models import Item, (User)", relative_path=relative_path
+                regex=r"from \.models import Item, (User)", relative_path=relative_path, include_location=True
             )
 
         declaration = json.loads(result)
-        assert Path(declaration["relative_path"]) == Path("test_repo/models.py")
+        assert declaration["location"] == {"relative_path": os.path.join("test_repo", "models.py"), "line": 31, "column": 6}
         assert self._symbol_matches_expected_name(declaration, "User")
         assert methods == ["textDocument/didOpen", "textDocument/definition", "textDocument/didClose"]
 

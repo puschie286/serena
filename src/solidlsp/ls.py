@@ -2200,7 +2200,16 @@ class SolidLanguageServer(ABC):
         :return: the collection of symbols in the file.
         """
         root_symbols = self._get_raw_document_symbols(relative_file_path, file_data=file_buffer)
+        return self._convert_raw_document_symbols(root_symbols, relative_file_path, file_buffer)
 
+    def _convert_raw_document_symbols(
+        self,
+        root_symbols: list[DocumentSymbol] | list[SymbolInformation] | None,
+        relative_file_path: str,
+        file_buffer: LSPFileBuffer,
+        normalize_name: Callable[[RawDocumentSymbol, str], str] | None = None,
+    ) -> DocumentSymbols:
+        """Convert a document symbol response without using the document symbol caches."""
         if root_symbols is None:
             log.warning(
                 f"Received None response from the Language Server for document symbols in {relative_file_path}. "
@@ -2213,6 +2222,7 @@ class SolidLanguageServer(ABC):
         log.debug("Received %d root symbols for %s from the language server", len(root_symbols), relative_file_path)
 
         body_factory = SymbolBodyFactory(file_buffer)
+        normalize = normalize_name or self._normalize_symbol_name
 
         def convert_to_unified_symbol(original_symbol_dict: RawDocumentSymbol) -> ls_types.UnifiedSymbolInformation:
             """
@@ -2265,7 +2275,7 @@ class SolidLanguageServer(ABC):
             # apply name normalization and count occurrences of each symbol name
             total_name_counts: dict[str, int] = defaultdict(lambda: 0)
             for symbol in symbols:
-                name = self._normalize_symbol_name(symbol, relative_file_path=relative_file_path)
+                name = normalize(symbol, relative_file_path)
                 symbol["name"] = name
                 total_name_counts[name] += 1
 
@@ -2905,11 +2915,12 @@ class SolidLanguageServer(ABC):
         """
         return definitions[0]
 
-    def _get_document_symbols_with_locations(self, relative_file_path: str) -> list[ls_types.UnifiedSymbolInformation]:
+    def _get_document_symbols_with_locations(
+        self, relative_file_path: str, document_symbols: DocumentSymbols
+    ) -> list[ls_types.UnifiedSymbolInformation]:
         abs_path = os.path.join(self.repository_root_path, relative_file_path)
         if self._path_contains_dots(relative_file_path):
             abs_path = str(pathlib.Path(abs_path).resolve())
-        document_symbols = self.request_document_symbols(relative_file_path)
         symbols = list(document_symbols.iter_symbols())
 
         # Make SymbolInformation and DocumentSymbol shapes consistent by ensuring every
@@ -2953,8 +2964,20 @@ class SolidLanguageServer(ABC):
         include_body: bool = False,
         body_factory: SymbolBodyFactory | None = None,
     ) -> ls_types.UnifiedSymbolInformation | None:
+        document_symbols = self.request_document_symbols(relative_file_path)
+        return self._find_symbol_at_location(relative_file_path, document_symbols, line, column, include_body, body_factory)
+
+    def _find_symbol_at_location(
+        self,
+        relative_file_path: str,
+        document_symbols: DocumentSymbols,
+        line: int,
+        column: int,
+        include_body: bool = False,
+        body_factory: SymbolBodyFactory | None = None,
+    ) -> ls_types.UnifiedSymbolInformation | None:
         candidates: list[tuple[tuple[int, int, int, int, int], ls_types.UnifiedSymbolInformation]] = []
-        for symbol in self._get_document_symbols_with_locations(relative_file_path):
+        for symbol in self._get_document_symbols_with_locations(relative_file_path, document_symbols):
             location = symbol["location"]
             symbol_range = location["range"]
             selection_range = symbol.get("selectionRange") or symbol_range
@@ -3133,12 +3156,11 @@ class SolidLanguageServer(ABC):
             assert implementation_path is not None
             implementation_line = implementation["range"]["start"]["line"]
             implementation_col = implementation["range"]["start"]["character"]
-            implementing_symbol = self._request_symbol_at_location(
+            implementing_symbol = self._request_implementation_symbol(
                 implementation_path,
                 implementation_line,
                 implementation_col,
                 include_body=include_body,
-                body_factory=None,
             )
             if implementing_symbol is None:
                 continue
@@ -3158,6 +3180,12 @@ class SolidLanguageServer(ABC):
             result.append(implementing_symbol)
 
         return result
+
+    def _request_implementation_symbol(
+        self, relative_file_path: str, line: int, column: int, include_body: bool
+    ) -> ls_types.UnifiedSymbolInformation | None:
+        """Resolve an implementation location returned by the language server to a symbol."""
+        return self._request_symbol_at_location(relative_file_path, line, column, include_body=include_body)
 
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:
         """

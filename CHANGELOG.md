@@ -51,6 +51,7 @@ Status of the `main` branch. Changes prior to the next official version change w
     if the IDE's plugin server is not reachable.
 
 * Language Servers:
+  - Fix: find C# implementations declared only in another target framework of a multi-targeted project.
   - Add opt-in ESLint findings to `get_diagnostics_for_file` for Angular projects.
   - Detect Angular and TypeScript versions from the workspace and discover ESLint flat configs with
     `eslint_config_path: auto`.
@@ -101,6 +102,7 @@ Status of the `main` branch. Changes prior to the next official version change w
     so `safe_delete_symbol` could delete a symbol that was still re-exported (#2286)
 
 * Tools:
+  - Add an `include_location` option to `find_declaration` to return declaration coordinates.
   - Performance: speed up Angular template navigation after TypeScript declaration lookups.
   - Fix: Tool `get_current_config` can now be called without an active project (#2332)
   - Add `locations_only` to `find_referencing_symbols` to return project-relative paths and zero-based

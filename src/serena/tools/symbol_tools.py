@@ -305,6 +305,7 @@ class FindDeclarationTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         containing_symbol_name_path: str | None = None,
         include_body: bool = False,
         include_info: bool = False,
+        include_location: bool = False,
     ) -> str:
         r"""
         Finds the declaration of a symbol.
@@ -318,6 +319,9 @@ class FindDeclarationTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched instead of the full file.
         :param include_body: whether to include the symbol's body in the result. Default False.
         :param include_info: whether to include additional info (hover-like). Default False.
+        :param include_location: whether to report the relative path and zero-based line and column in a nested ``location`` field.
+            The position is the start of the symbol's selection range, falling back to the start of its declaration range.
+            The column uses the language server's position encoding.
         """
         relative_path = self._sanitize_input_param(relative_path)
         regex = self._sanitize_input_param(regex)
@@ -329,6 +333,7 @@ class FindDeclarationTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 containing_symbol_name_path=containing_symbol_name_path,
                 include_body=include_body,
                 include_info=include_info,
+                include_location=include_location,
             )
             .represent()
         )
