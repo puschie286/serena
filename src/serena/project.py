@@ -2,6 +2,7 @@
 
 import logging
 import os
+import stat
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -490,19 +491,25 @@ class Project(ToStringMixin):
         def _tostring_includes(self) -> list[str]:
             return ["rel_path"]
 
-    def gather_source_files(self, relative_path: str = "") -> list[ProjectFile]:
+    def gather_source_files(self, relative_path: str = "", *, on_followed_link: Callable[[], None] | None = None) -> list[ProjectFile]:
         """
         Retrieves all (non-ignored) project source files, optionally limited to the given path.
         The limitation to source files depends on the language backend and its identification of
         source files.
 
         :param relative_path: if provided, restrict search to this path
+        :param on_followed_link: callback when discovery includes a link or other Windows reparse point
         :return: list of project files
         """
-        return self.gather_project_files(relative_path=relative_path, code_files_only=True)
+        return self.gather_project_files(relative_path=relative_path, code_files_only=True, on_followed_link=on_followed_link)
 
     def gather_project_files(
-        self, relative_path: str = "", code_files_only: bool = False, skip_ignored_files: bool = True
+        self,
+        relative_path: str = "",
+        code_files_only: bool = False,
+        skip_ignored_files: bool = True,
+        *,
+        on_followed_link: Callable[[], None] | None = None,
     ) -> list[ProjectFile]:
         """
         Retrieves all (non-ignored) project files, optionally limited to the given path
@@ -513,8 +520,26 @@ class Project(ToStringMixin):
         :param relative_path: if provided, restrict search to this path
         :param code_files_only: whether to ignore files that are not source files.
             The identification of source files depends on the language backend.
+        :param on_followed_link: callback when discovery includes a link or other Windows reparse point
         :return: list of project files
         """
+
+        def check_for_link(entry: os.DirEntry) -> None:
+            nonlocal on_followed_link
+            if on_followed_link is None:
+                return
+            try:
+                entry_stat = entry.stat(follow_symlinks=False)
+                is_link = entry.is_symlink() or bool(getattr(entry_stat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            except FileNotFoundError:
+                return
+            except OSError:
+                # The inventory cannot establish that this entry is reachable by the watcher.
+                is_link = True
+            if is_link:
+                on_followed_link()
+                on_followed_link = None
+
         start_path = os.path.join(self.project_root, relative_path)
         if not self.is_path_in_project(start_path):
             raise ValueError(f"Path {relative_path} points outside the project root ({self.project_root})")
@@ -527,7 +552,9 @@ class Project(ToStringMixin):
 
         if os.path.isfile(start_path):
             if not self.is_ignored_path(start_path, ignore_non_source_files=code_files_only, is_file=True):
-                return [self.ProjectFile.from_abs_path(start_path, self)]
+                project_file = self.ProjectFile.from_abs_path(start_path, self)
+                check_for_link(project_file.dir_entry)
+                return [project_file]
             else:
                 return []
         else:
@@ -565,6 +592,9 @@ class Project(ToStringMixin):
             # collect non-ignored files
             result = []
             for root, dirs, files in walk_dir_entries(start_path, followlinks=follow_links, is_ignored_dir=is_ignored_dir):
+                if on_followed_link is not None:
+                    for directory in dirs:
+                        check_for_link(directory)
                 for file in files:
                     if not follow_links and file.is_symlink():
                         continue
@@ -580,6 +610,8 @@ class Project(ToStringMixin):
                             )
                             continue
                         if not is_ignored_file(rel_file_path, abs_file_path):
+                            if on_followed_link is not None:
+                                check_for_link(file)
                             result.append(self.ProjectFile(file, rel_file_path))
                     except FileNotFoundError:
                         log.warning(

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from sensai.util.logging import LogTime
 
 from serena.config.serena_config import LanguageServerFileSystemSyncStrategy, ProjectConfig, SerenaPaths
+from serena.util.windows_file_change_source import WindowsFileChangeSource
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerIdLike
 from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
@@ -272,6 +273,7 @@ class LanguageServerManager:
         :param save_cache: whether to save the cache before stopping
         :param timeout: timeout for shutdown of each language server
         """
+        self._file_change_notifier.close()
         for ls in self._language_servers.values():
             self._stop_language_server(ls, save_cache=save_cache, timeout=timeout)
 
@@ -299,7 +301,7 @@ class LanguageServerManager:
 
     def sync_file_system_changes(self) -> int:
         """
-        Polls the file system for changes to source files and notifies the language servers of any changes
+        Detects changes to source files and notifies the language servers of any changes
         (particularly changes that happened outside of Serena's own file tools, which are not covered by
         the notifications sent by those tools/CodeEditor).
 
@@ -317,17 +319,27 @@ class LanguageServerFileChangeNotifier:
     def __init__(self, project: "Project", language_server_manager: LanguageServerManager, initial_poll: bool = True) -> None:
         self._project = project
         self._language_server_manager = language_server_manager
-        if project.ls_file_system_sync_strategy == LanguageServerFileSystemSyncStrategy.FULL:
+        self._lock = threading.Lock()
+        strategy = getattr(project, "ls_file_system_sync_strategy", LanguageServerFileSystemSyncStrategy.FULL)
+        if strategy == LanguageServerFileSystemSyncStrategy.FULL:
             self._event_detector: _LanguageServerFileChangeEventDetector = _FullLanguageServerFileChangeEventDetector(project)
-        elif project.ls_file_system_sync_strategy == LanguageServerFileSystemSyncStrategy.NONE:
+        elif strategy == LanguageServerFileSystemSyncStrategy.NONE:
             self._event_detector = _DisabledLanguageServerFileChangeEventDetector()
         else:
-            raise ValueError(f"Unsupported language-server file-system synchronization strategy: {project.ls_file_system_sync_strategy}")
+            raise ValueError(f"Unsupported language-server file-system synchronization strategy: {strategy}")
 
         if initial_poll:
-            # initialize change detection; full synchronization establishes its baseline on the first call
-            with LogTime("Initialising file change notifier"):
-                self.poll_and_notify()
+            try:
+                with LogTime("Initialising file change notifier"):
+                    self.poll_and_notify()
+            except BaseException:
+                self.close()
+                raise
+
+    def close(self) -> None:
+        """Stop watching the project directory."""
+        with self._lock:
+            self._event_detector.close()
 
     def poll_and_notify(self) -> int:
         """
@@ -343,11 +355,13 @@ class LanguageServerFileChangeNotifier:
         :return: the number of change events sent (0 if nothing changed, if no language server is
             running yet, or while full synchronization establishes its baseline).
         """
-        events = self._event_detector.get_events()
+        with self._lock:
+            events = self._event_detector.get_events()
+            if events:
+                self._notify(events)
+            return len(events)
 
-        if not events:
-            return 0
-
+    def _notify(self, events: list[tuple[str, FileChangeType]]) -> None:
         # create the change didChangeWatchedFiles notification
         changes: list[FileEvent] = [
             {"uri": Path(self._project.project_root, rel_path).resolve().as_uri(), "type": change_type} for rel_path, change_type in events
@@ -381,61 +395,82 @@ class LanguageServerFileChangeNotifier:
                 except Exception as e:
                     log.error(f"Failed to refresh newly created file {rel_path!r} in language server", exc_info=e)
 
-        return len(events)
-
 
 class _LanguageServerFileChangeEventDetector(ABC):
     """Detects source-file changes made outside Serena."""
 
     @abstractmethod
     def get_events(self) -> list[tuple[str, FileChangeType]]:
-        """
-        Gets source-file changes since the previous call.
+        """Return each changed file's project-relative path and change type."""
 
-        :return: pairs containing each changed file's project-relative path and change type.
-        """
+    def close(self) -> None:
+        """Release resources held by the detector."""
 
 
 class _FullLanguageServerFileChangeEventDetector(_LanguageServerFileChangeEventDetector):
-    """Detects source-file changes by comparing full file-system snapshots.
-
-    The snapshots contain exactly the files returned by the project's source-file discovery, so no
-    separate file-discovery logic has to be kept in sync. Creating a snapshot requires a directory
-    walk and one ``os.stat`` call per tracked file.
-    """
+    """Compare source-file snapshots when a directory watch cannot rule out changes."""
 
     def __init__(self, project: "Project") -> None:
         self._project = project
-        self._last_seen_mtimes: dict[str, float] | None = None
-        self._lock = threading.Lock()
+        self._source_mtimes: dict[str, int] | None = None
+        project_root = getattr(project, "project_root", None)
+        self._change_source = WindowsFileChangeSource.try_create(project_root) if isinstance(project_root, str) else None
 
-    def get_events(self) -> list[tuple[str, FileChangeType]]:
-        # gather the current source-file snapshot
-        current: dict[str, float] = {}
-        for source_file in self._project.gather_source_files():
+    def close(self) -> None:
+        if self._change_source is not None:
+            self._change_source.close()
+            self._change_source = None
+
+    def _may_affect_source_files(self, relative_path: str, previous: dict[str, int]) -> bool:
+        if relative_path in previous:
+            return True
+        path = Path(self._project.project_root, relative_path)
+        try:
+            is_file = path.is_file()
+        except OSError:
+            return True
+        return not self._project.is_ignored_path(relative_path, ignore_non_source_files=is_file, is_file=is_file)
+
+    def _scan_source_mtimes(self) -> dict[str, int]:
+        # A followed link can place a source outside the directory watched by Windows.
+        if self._change_source is None:
+            files = self._project.gather_source_files()
+        else:
+            files = self._project.gather_source_files(on_followed_link=self.close)
+
+        current: dict[str, int] = {}
+        for source_file in files:
             try:
-                stat = source_file.dir_entry.stat()
-                current[source_file.rel_path] = stat.st_mtime
+                current[source_file.rel_path] = source_file.dir_entry.stat().st_mtime_ns
             except OSError:
                 continue
+        return current
 
-        # read, compare and replace snapshots under the lock only
-        with self._lock:
-            previous = self._last_seen_mtimes
-            self._last_seen_mtimes = current
-
-            if previous is None:
+    def get_events(self) -> list[tuple[str, FileChangeType]]:
+        previous = self._source_mtimes
+        if self._change_source is not None and previous is not None:
+            paths = self._change_source.drain()
+            if paths is not None and not any(self._may_affect_source_files(path, previous) for path in set(paths)):
                 return []
 
-            events: list[tuple[str, FileChangeType]] = []
-            for rel_path, mtime in current.items():
-                prev_mtime = previous.get(rel_path)
-                if prev_mtime is None:
-                    events.append((rel_path, FileChangeType.Created))
-                elif mtime > prev_mtime:
-                    events.append((rel_path, FileChangeType.Changed))
-            events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
+        # Reconcile the snapshot if directory notifications are unavailable, incomplete, or relevant.
+        try:
+            current = self._scan_source_mtimes()
+        except BaseException:
+            self.close()
+            raise
+        self._source_mtimes = current
+        if previous is None:
+            return []
 
+        events: list[tuple[str, FileChangeType]] = []
+        for rel_path, mtime in current.items():
+            prev_mtime = previous.get(rel_path)
+            if prev_mtime is None:
+                events.append((rel_path, FileChangeType.Created))
+            elif mtime != prev_mtime:
+                events.append((rel_path, FileChangeType.Changed))
+        events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
         return events
 
 

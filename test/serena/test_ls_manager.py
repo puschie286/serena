@@ -3,7 +3,6 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from unittest.mock import MagicMock
 
 import psutil
 import pytest
@@ -211,7 +210,7 @@ class _ManagerWithExitedServer:
 def manager_with_exited_server(_cleanup_leftover_pids) -> _ManagerWithExitedServer:
     ls_id = LanguageServerId("python")
     factory = _FakeLanguageServerFactory(fail_ids=set())
-    manager = LanguageServerManager.from_languages([ls_id], factory, project=MagicMock())
+    manager = LanguageServerManager.from_languages([ls_id], factory, project=_ProjectWithoutFiles())
     exited = factory.created[ls_id]
     assert exited.proc is not None
     _cleanup_leftover_pids.append(exited.proc.pid)
